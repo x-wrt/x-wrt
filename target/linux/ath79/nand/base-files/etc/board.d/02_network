@@ -12,6 +12,7 @@ ath79_setup_interfaces()
 	motorola,ncap-500)
 		ucidef_set_interface_lan "eth0"
 		;;
+	domywifi,dw33d-nor|\
 	domywifi,dw33d)
 		ucidef_add_switch "switch0" \
 			"0u@eth0" "1:wan" "2:lan" "3:lan" "4:lan" "5:lan" "6u@eth1"
