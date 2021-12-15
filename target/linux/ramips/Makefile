@@ -17,6 +17,7 @@ define Target/Description
 endef
 
 include $(INCLUDE_DIR)/target.mk
+FILES_DIR += $(wildcard $(TOPDIR)/target/linux/mediatek/files-natflow-$(KERNEL_PATCHVER))
 DEFAULT_PACKAGES += kmod-leds-gpio kmod-gpio-button-hotplug
 
 $(eval $(call BuildTarget))
