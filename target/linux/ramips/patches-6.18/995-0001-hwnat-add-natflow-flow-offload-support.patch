@@ -1,0 +1,1203 @@
+From 6cde0543862b07d5585b771a4903dfe81d389557 Mon Sep 17 00:00:00 2001
+From: Chen Minqiang <ptpt52@gmail.com>
+Date: Wed, 29 Apr 2026 04:24:57 +0800
+Subject: [PATCH] hwnat: add natflow flow offload support
+
+Use the DSA conduit tag protocol to distinguish native MTK ports from
+MxL862xx management VIDs. Keep the path field at 16 bits by omitting
+the VID's fixed top two bits and reserving five bits for the physical
+port, so port 16 retains its VID and QDMA queue mapping.
+
+Support the YT922x four-byte tag using the full 16-bit port control word
+as the outer VLAN TCI. Reject native eight-byte tags and VLAN-filtering
+ports whose access PVID policy cannot be reproduced by this PPE path.
+
+Initialize the forwarding-path context before resolving WDMA paths for
+the context-based dev_fill_forward_path() interface.
+
+Track TX and RX WED ownership per hardware slot. Query the wireless flow
+priority before binding and implement WCID flow flush/idle callbacks under
+the slot lock, preserving the upstream SCS/MSCS lifecycle.
+
+Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
+---
+--- a/drivers/net/ethernet/mediatek/Makefile
++++ b/drivers/net/ethernet/mediatek/Makefile
+@@ -4,7 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_NET_MEDIATEK_SOC) += mtk_eth.o
+-mtk_eth-y := mtk_eth_soc.o mtk_eth_path.o mtk_ppe.o mtk_ppe_debugfs.o mtk_ppe_offload.o
++mtk_eth-y := mtk_eth_soc.o mtk_eth_path.o mtk_ppe_natflow.o mtk_ppe_debugfs.o mtk_ppe_natflow_offload.o
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed.o mtk_wed_mcu.o mtk_wed_wo.o
+ ifdef CONFIG_DEBUG_FS
+ mtk_eth-$(CONFIG_NET_MEDIATEK_SOC_WED) += mtk_wed_debugfs.o
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -34,6 +34,8 @@
+ #include <net/checksum.h>
+ #include <net/page_pool/helpers.h>
+ #include <linux/genalloc.h>
++#include <linux/netfilter.h>
++#include <net/netfilter/nf_flow_table.h>
+ 
+ #include "mtk_eth_soc.h"
+ #include "mtk_wed.h"
+@@ -1539,7 +1541,17 @@ static void mtk_tx_set_dma_desc_v1(struc
+ 		/* vlan header offload */
+ 		if (info->vlan)
+ 			data |= TX_DMA_INS_VLAN | info->vlan_tci;
++		if (info->natflow) {
++			if (!netdev_uses_dsa(dev) && !info->vlan) {
++				data |= TX_DMA_INS_VLAN | 1;
++			}
++		}
+ 	}
++	if (info->natflow) {
++		data &= ~(TX_DMA_FPORT_MASK << TX_DMA_FPORT_SHIFT);
++		data |= (0x4 & TX_DMA_FPORT_MASK) << TX_DMA_FPORT_SHIFT;
++	}
++
+ 	WRITE_ONCE(desc->txd4, data);
+ }
+ 
+@@ -1576,6 +1588,10 @@ static void mtk_tx_set_dma_desc_v2(struc
+ 	}
+ 
+ 	data |= TX_DMA_SWC_V2 | QID_BITS_V2(info->qid);
++	if (info->natflow) {
++		data &= ~(TX_DMA_FPORT_MASK_V2 << TX_DMA_FPORT_SHIFT_V2);
++		data |= (PSE_PPE0_PORT & TX_DMA_FPORT_MASK_V2) << TX_DMA_FPORT_SHIFT_V2;
++	}
+ 	WRITE_ONCE(desc->txd4, data);
+ 
+ 	data = 0;
+@@ -1593,6 +1609,11 @@ static void mtk_tx_set_dma_desc_v2(struc
+ 	data = 0;
+ 	if (info->first && info->vlan)
+ 		data |= TX_DMA_INS_VLAN_V2 | info->vlan_tci;
++	if (info->first && info->natflow) {
++		if (!netdev_uses_dsa(dev) && !info->vlan) {
++			data |= TX_DMA_INS_VLAN_V2 | 1;
++		}
++	}
+ 	WRITE_ONCE(desc->txd6, data);
+ 
+ 	WRITE_ONCE(desc->txd7, 0);
+@@ -1733,6 +1754,7 @@ next:
+ 		.vlan = skb_vlan_tag_present(skb),
+ 		.vlan_tci = skb_vlan_tag_get(skb),
+ 		.first = true,
++		.natflow = ((skb->mark & HWNAT_QUEUE_MAPPING_MAGIC_MASK) == HWNAT_QUEUE_MAPPING_MAGIC && (skb->hash & HWNAT_QUEUE_MAPPING_MAGIC_MASK) == HWNAT_QUEUE_MAPPING_MAGIC),
+ 	};
+ 
+ 	if (cur_skb != skb) {
+@@ -2440,7 +2462,6 @@ static int mtk_poll_rx(struct napi_struc
+ 	while (done < budget) {
+ 		unsigned int pktlen, *rxdcsum;
+ 		struct net_device *netdev;
+-		u32 hash, reason;
+ 		int mac = 0;
+ 
+ 		ring = mtk_get_rx_ring(eth);
+@@ -2572,18 +2593,8 @@ static int mtk_poll_rx(struct napi_struc
+ 		bytes += skb->len;
+ 
+ 		if (mtk_is_netsys_v3_or_greater(eth)) {
+-			reason = FIELD_GET(MTK_RXD5_PPE_CPU_REASON, trxd.rxd5);
+-			hash = trxd.rxd5 & MTK_RXD5_FOE_ENTRY;
+-			if (hash != MTK_RXD5_FOE_ENTRY)
+-				skb_set_hash(skb, jhash_1word(hash, 0),
+-					     PKT_HASH_TYPE_L4);
+ 			rxdcsum = &trxd.rxd3;
+ 		} else {
+-			reason = FIELD_GET(MTK_RXD4_PPE_CPU_REASON, trxd.rxd4);
+-			hash = trxd.rxd4 & MTK_RXD4_FOE_ENTRY;
+-			if (hash != MTK_RXD4_FOE_ENTRY)
+-				skb_set_hash(skb, jhash_1word(hash, 0),
+-					     PKT_HASH_TYPE_L4);
+ 			rxdcsum = &trxd.rxd4;
+ 		}
+ 
+@@ -2605,11 +2616,33 @@ static int mtk_poll_rx(struct napi_struc
+ 				skb_dst_set_noref(skb, &eth->dsa_meta[port]->dst);
+ 		}
+ 
+-		if (reason == MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-			mtk_ppe_check_skb(eth->ppe[ppe_idx], skb, hash, -1, 0);
+-
+-		skb_record_rx_queue(skb, 0);
+-		napi_gro_receive(napi, skb);
++		if (mtk_is_netsys_v3_or_greater(eth)) {
++			switch (mtk_offload_check_rx_v2(eth, ppe_idx, skb, trxd.rxd5)) {
++			case 0:
++				skb_record_rx_queue(skb, 0);
++				napi_gro_receive(napi, skb);
++				break;
++			case 1:
++				skb_record_rx_queue(skb, 0);
++				netif_receive_skb(skb);
++				break;
++			default:
++				dev_kfree_skb(skb);
++			}
++		} else {
++			switch (mtk_offload_check_rx(eth, ppe_idx, skb, trxd.rxd4)) {
++			case 0:
++				skb_record_rx_queue(skb, 0);
++				napi_gro_receive(napi, skb);
++				break;
++			case 1:
++				skb_record_rx_queue(skb, 0);
++				netif_receive_skb(skb);
++				break;
++			default:
++				dev_kfree_skb(skb);
++			}
++		}
+ 
+ skip_rx:
+ 		ring->data[idx] = new_data;
+@@ -3829,21 +3862,35 @@ static int mtk_device_event(struct notif
+ 	struct dsa_port *dp;
+ 	unsigned int queue;
+ 
+-	if (event != NETDEV_CHANGE)
++	if (event != NETDEV_CHANGE || mtk_uses_dsa(dev)) {
+ 		return NOTIFY_DONE;
++	}
+ 
+-	netdev_for_each_lower_dev(dev, ldev, iter) {
+-		if (netdev_priv(ldev) == mac)
+-			goto found;
++	if (dsa_user_dev_check(dev)) {
++		netdev_for_each_lower_dev(dev, ldev, iter) {
++			if (netdev_priv(ldev) == mac)
++				goto found;
++		}
+ 	}
+ 
++	if (netdev_priv(dev) == mac)
++		goto found;
++
+ 	return NOTIFY_DONE;
+ 
+ found:
+-	if (!dsa_user_dev_check(dev))
+-		return NOTIFY_DONE;
++	if (dsa_user_dev_check(dev)) {
++		mtk_update_dsa_queue_map(eth);
++		dp = dsa_port_from_netdev(dev);
++		if (dp->index >= MTK_DSA_USER_PORT_MAX)
++			return NOTIFY_DONE;
++		queue = mac->dsa_queue_base + mac->dsa_port_rank[dp->index];
++	} else {
++		queue = mac->id;
++	}
+ 
+-	mtk_update_dsa_queue_map(eth);
++	if (queue >= eth->soc->num_tx_queues)
++		return NOTIFY_DONE;
+ 
+ 	if (__ethtool_get_link_ksettings(dev, &s))
+ 		return NOTIFY_DONE;
+@@ -3851,16 +3898,7 @@ found:
+ 	if (s.base.speed == 0 || s.base.speed == ((__u32)-1))
+ 		return NOTIFY_DONE;
+ 
+-	dp = dsa_port_from_netdev(dev);
+-	if (dp->index >= MTK_DSA_USER_PORT_MAX)
+-		return NOTIFY_DONE;
+-
+-	queue = mac->dsa_queue_base + mac->dsa_port_rank[dp->index];
+-	if (queue >= eth->soc->num_tx_queues)
+-		return NOTIFY_DONE;
+-
+-	if (mac->speed > 0 && mac->speed <= s.base.speed)
+-		s.base.speed = 0;
++	pr_info("[qos]mtk_device_event: set dev=%s queue=%d speed=%u\n", dev->name, queue, s.base.speed);
+ 
+ 	mtk_set_queue_speed(eth, queue, s.base.speed);
+ 
+@@ -3964,6 +4002,7 @@ static int mtk_open(struct net_device *d
+ 			md_dst->u.port_info.port_id = i;
+ 			eth->dsa_meta[i] = md_dst;
+ 		}
++#if 1
+ 	} else {
+ 		/* Hardware DSA untagging and VLAN RX offloading need to be
+ 		 * disabled if at least one MAC does not use DSA.
+@@ -3974,6 +4013,7 @@ static int mtk_open(struct net_device *d
+ 		mtk_w32(eth, val, MTK_CDMP_IG_CTRL);
+ 
+ 		mtk_w32(eth, 0, MTK_CDMP_EG_CTRL);
++#endif
+ 	}
+ 
+ 	return 0;
+@@ -4545,10 +4585,12 @@ static int mtk_hw_init(struct mtk_eth *e
+ 	val = mtk_r32(eth, MTK_CDMQ_IG_CTRL);
+ 	mtk_w32(eth, val | MTK_CDMQ_STAG_EN, MTK_CDMQ_IG_CTRL);
+ 	if (mtk_is_netsys_v1(eth)) {
++		/* Hardware special tag parsing needs to be disabled for netsys_v1 */
+ 		val = mtk_r32(eth, MTK_CDMP_IG_CTRL);
+-		mtk_w32(eth, val | MTK_CDMP_STAG_EN, MTK_CDMP_IG_CTRL);
++		val &= ~MTK_CDMP_STAG_EN;
++		mtk_w32(eth, val, MTK_CDMP_IG_CTRL);
+ 
+-		mtk_w32(eth, 1, MTK_CDMP_EG_CTRL);
++		mtk_w32(eth, 0, MTK_CDMP_EG_CTRL);
+ 	}
+ 
+ 	/* set interrupt delays based on current Net DIM sample */
+@@ -5153,6 +5195,51 @@ static netdev_features_t mtk_features_ch
+ }
+ #endif
+ 
++static int
++mtk_flow_offload(flow_offload_type_t type, flow_offload_t *flow,
++		flow_offload_hw_path_t *src,
++		flow_offload_hw_path_t *dest)
++{
++	struct mtk_mac *mac = NULL;
++	struct mtk_eth *eth;
++
++	if (src->dev->netdev_ops->ndo_flow_offload == mtk_flow_offload) {
++		mac = netdev_priv(src->dev);
++	} else if (dest->dev->netdev_ops->ndo_flow_offload == mtk_flow_offload) {
++		mac = netdev_priv(dest->dev);
++	} else {
++		return -EINVAL;
++	}
++
++	eth = mac->hw;
++
++	if (!eth->soc->offload_version)
++		return -EINVAL;
++
++	return mtk_flow_offload_add(eth, type, flow, src, dest);
++}
++
++static int mtk_flow_offload_check(flow_offload_hw_path_t *path)
++{
++	if (!(path->flags & FLOW_OFFLOAD_PATH_ETHERNET))
++		return -EINVAL;
++
++	if ((path->flags & FLOW_OFFLOAD_PATH_STOP)) {
++		struct mtk_mac *mac = netdev_priv(path->dev);
++
++		mtk_flow_offload_stop(mac->hw);
++	} else if ((path->flags & FLOW_OFFLOAD_PATH_DEL)) {
++		struct mtk_mac *mac = netdev_priv(path->dev);
++		struct mtk_eth *eth = mac->hw;
++		int i;
++		for (i = 0; i < eth->soc->ppe_num && eth->ppe[i] != NULL; i++) {
++			mtk_flow_offload_foe_delete(eth, i, path->vlan_proto);
++			mtk_flow_offload_foe_delete(eth, i, path->vlan_id);
++		}
++	}
++	return 0;
++}
++
+ static const struct ethtool_ops mtk_ethtool_ops = {
+ 	.get_link_ksettings	= mtk_get_link_ksettings,
+ 	.set_link_ksettings	= mtk_set_link_ksettings,
+@@ -5188,7 +5275,6 @@ static const struct net_device_ops mtk_n
+ #ifdef CONFIG_NET_POLL_CONTROLLER
+ 	.ndo_poll_controller	= mtk_poll_controller,
+ #endif
+-	.ndo_setup_tc		= mtk_eth_setup_tc,
+ 	.ndo_bpf		= mtk_xdp,
+ 	.ndo_xdp_xmit		= mtk_xdp_xmit,
+ 	.ndo_select_queue	= mtk_select_queue,
+@@ -5417,7 +5503,7 @@ no_pcs:
+ 
+ 	SET_NETDEV_DEV(eth->netdev[id], eth->dev);
+ 	eth->netdev[id]->watchdog_timeo = 5 * HZ;
+-	eth->netdev[id]->netdev_ops = &mtk_netdev_ops;
++	eth->netdev[id]->netdev_ops = &eth->netdev_ops;
+ 	eth->netdev[id]->base_addr = (unsigned long)eth->base;
+ 
+ 	eth->netdev[id]->hw_features = eth->soc->hw_features;
+@@ -5588,6 +5674,11 @@ static int mtk_probe(struct platform_dev
+ 		return -ENOMEM;
+ 
+ 	eth->soc = of_device_get_match_data(&pdev->dev);
++	eth->netdev_ops = mtk_netdev_ops;
++	if (eth->soc->offload_version) {
++		eth->netdev_ops.ndo_flow_offload = mtk_flow_offload;
++		eth->netdev_ops.ndo_flow_offload_check = mtk_flow_offload_check;
++	}
+ 
+ 	eth->dev = &pdev->dev;
+ 	eth->dma_dev = &pdev->dev;
+@@ -5878,7 +5969,7 @@ err_deinit_ppe:
+ 		netif_napi_del(&eth->rx_napi);
+ 		free_netdev(eth->dummy_dev);
+ 	}
+-	mtk_ppe_deinit(eth);
++	mtk_eth_offload_exit(eth);
+ 	mtk_mdio_cleanup(eth);
+ err_free_dev:
+ 	mtk_free_dev(eth);
+@@ -5897,6 +5988,8 @@ static void mtk_remove(struct platform_d
+ 	struct mtk_mac *mac;
+ 	int i;
+ 
++	mtk_eth_offload_exit(eth);
++
+ 	/* stop all devices to make sure that dma is properly shut down */
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+ 		if (!eth->netdev[i])
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -41,6 +41,7 @@
+ #define MTK_TX_DMA_BUF_LEN_V2	0xffff
+ #define MTK_QDMA_RING_SIZE	2048
+ #define MTK_DMA_SIZE(x)		(SZ_##x)
++#define MTK_MAC_COUNT		3
+ #define MTK_FQ_DMA_HEAD		32
+ #define MTK_FQ_DMA_LENGTH	2048
+ #define MTK_RX_ETH_HLEN		(ETH_HLEN + ETH_FCS_LEN)
+@@ -61,8 +62,7 @@
+ 				 NETIF_F_TSO6 | \
+ 				 NETIF_F_FRAGLIST | \
+ 				 NETIF_F_GSO_FRAGLIST | \
+-				 NETIF_F_IPV6_CSUM |\
+-				 NETIF_F_HW_TC)
++				 NETIF_F_IPV6_CSUM)
+ #define MTK_HW_FEATURES_MT7628	(NETIF_F_SG | NETIF_F_RXCSUM)
+ #define NEXT_DESP_IDX(X, Y)	(((X) + 1) & ((Y) - 1))
+ 
+@@ -322,6 +322,8 @@
+ #define MTK_RLS_DONE_INT	BIT(0)
+ 
+ /* QDMA TX NUM */
++#define MTK_QDMA_TX_NUM		16
++#define MTK_QDMA_TX_MASK	(MTK_QDMA_TX_NUM - 1)
+ #define QID_BITS_V2(x)		(((x) & 0x3f) << 16)
+ #define MTK_QDMA_GMAC2_QID	8
+ 
+@@ -384,7 +386,7 @@
+ #endif
+ 
+ /* QDMA descriptor rxd3 */
+-#define RX_DMA_VID(x)		((x) & VLAN_VID_MASK)
++#define RX_DMA_VID(x)		((x) & 0x1fff) /* ext hnat need this for hash HWNAT_QUEUE_MAPPING_HASH_MASK */
+ #define RX_DMA_TCI(x)		((x) & (VLAN_PRIO_MASK | VLAN_VID_MASK))
+ #define RX_DMA_VPID(x)		(((x) >> 16) & 0xffff)
+ 
+@@ -669,6 +671,17 @@
+ #define MTK_FE_IRQ_RX		1
+ #define MTK_FE_IRQ_NUM		(MTK_FE_IRQ_RX + 1)
+ 
++/* natflow.h */
++#if (defined(CONFIG_PINCTRL_MT7988) || defined(CONFIG_PINCTRL_MT7987) || defined(CONFIG_PINCTRL_MT7986) || defined(CONFIG_PINCTRL_MT7981))
++#define HWNAT_QUEUE_MAPPING_MAGIC      0x8000
++#define HWNAT_QUEUE_MAPPING_MAGIC_MASK 0xc000
++#define HWNAT_QUEUE_MAPPING_HASH_MASK  0x3fff
++#else
++#define HWNAT_QUEUE_MAPPING_MAGIC      0x8000
++#define HWNAT_QUEUE_MAPPING_MAGIC_MASK 0xe000
++#define HWNAT_QUEUE_MAPPING_HASH_MASK  0x1fff
++#endif
++
+ struct mtk_rx_dma {
+ 	unsigned int rxd1;
+ 	unsigned int rxd2;
+@@ -1179,6 +1192,7 @@ struct mtk_tx_dma_desc_info {
+ 	u8		vlan:1;
+ 	u8		first:1;
+ 	u8		last:1;
++	u8		natflow:1;
+ };
+ 
+ struct mtk_reg_map {
+@@ -1334,6 +1348,7 @@ struct mtk_soc_data {
+  */
+ 
+ struct mtk_eth {
++	struct net_device_ops		netdev_ops;
+ 	struct device			*dev;
+ 	struct device			*dma_dev;
+ 	void __iomem			*base;
+@@ -1388,7 +1403,7 @@ struct mtk_eth {
+ 	struct metadata_dst		*dsa_meta[MTK_MAX_DSA_PORTS];
+ 
+ 	struct mtk_ppe			*ppe[3];
+-	struct rhashtable		flow_table;
++	void __rcu			*flow_func;
+ 
+ 	struct bpf_prog			__rcu *prog;
+ 
+@@ -1561,6 +1576,14 @@ static inline bool mtk_interface_mode_is
+ 	}
+ }
+ 
++static inline u32 mtk_get_ib2_mib_counter_mask(struct mtk_eth *eth)
++{
++	if (mtk_is_netsys_v2_or_greater(eth))
++		return MTK_FOE_IB2_MIB_CNT_V2;
++
++	return MTK_FOE_IB2_MIB_CNT;
++}
++
+ /* read the hardware status register */
+ void mtk_stats_update_mac(struct mtk_mac *mac);
+ 
+@@ -1574,6 +1597,16 @@ int mtk_gmac_gephy_path_setup(struct mtk
+ int mtk_gmac_rgmii_path_setup(struct mtk_eth *eth, int mac_id);
+ int mtk_gmac_usxgmii_path_setup(struct mtk_eth *eth, int mac_id);
+ 
++void mtk_offload_keepalive(struct mtk_eth *eth, int ppe_idx, unsigned int hash);
++void mtk_eth_offload_exit(struct mtk_eth *eth);
++int mtk_flow_offload_add(struct mtk_eth *eth, flow_offload_type_t type,
++			 flow_offload_t *flow,
++			 flow_offload_hw_path_t *src,
++			 flow_offload_hw_path_t *dest);
++void mtk_flow_offload_foe_delete(struct mtk_eth *eth, int ppe_idx, u16 hash);
++void mtk_flow_offload_stop(struct mtk_eth *eth);
++int mtk_offload_check_rx(struct mtk_eth *eth, int ppe_idx, struct sk_buff *skb, u32 rxd4);
++int mtk_offload_check_rx_v2(struct mtk_eth *eth, int ppe_idx, struct sk_buff *skb, u32 rxd5);
+ int mtk_eth_offload_init(struct mtk_eth *eth, u8 id);
+ int mtk_eth_setup_tc(struct net_device *dev, enum tc_setup_type type,
+ 		     void *type_data);
+@@ -1586,5 +1619,4 @@ int mtk_flow_offload_cmd(struct mtk_eth
+ void mtk_flow_offload_cleanup(struct mtk_eth *eth, struct list_head *list);
+ void mtk_eth_set_dma_device(struct mtk_eth *eth, struct device *dma_dev);
+ 
+-
+ #endif /* MTK_ETH_H */
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -7,6 +7,7 @@
+ #include <linux/kernel.h>
+ #include <linux/bitfield.h>
+ #include <linux/rhashtable.h>
++#include <linux/spinlock.h>
+ 
+ struct cfg80211_flow_info;
+ 
+@@ -19,7 +20,12 @@ struct mtk_flow_match {
+ 	void *arg;
+ };
+ 
++#if defined(CONFIG_PINCTRL_MT7988) || defined(CONFIG_PINCTRL_MT7987) || \
++    defined(CONFIG_PINCTRL_MT7986) || defined(CONFIG_PINCTRL_MT7981)
+ #define MTK_PPE_ENTRIES_SHIFT		4
++#else
++#define MTK_PPE_ENTRIES_SHIFT		3
++#endif
+ #define MTK_PPE_ENTRIES			(1024 << MTK_PPE_ENTRIES_SHIFT)
+ #define MTK_PPE_HASH_MASK		(MTK_PPE_ENTRIES - 1)
+ #define MTK_PPE_WAIT_TIMEOUT_US		1000000
+@@ -45,6 +51,7 @@ struct mtk_flow_match {
+ 
+ /* CONFIG_MEDIATEK_NETSYS_V2 */
+ #define MTK_FOE_IB1_BIND_TIMESTAMP_V2	GENMASK(7, 0)
++#define MTK_FOE_IB1_BIND_KEEPALIVE_V2	BIT(13)
+ #define MTK_FOE_IB1_BIND_VLAN_LAYER_V2	GENMASK(16, 14)
+ #define MTK_FOE_IB1_BIND_PPPOE_V2	BIT(17)
+ #define MTK_FOE_IB1_BIND_VLAN_TAG_V2	BIT(18)
+@@ -143,14 +150,18 @@ struct mtk_foe_mac_info {
+ 
+ /* software-only entry type */
+ struct mtk_foe_bridge {
+-	u8 dest_mac[ETH_ALEN];
+-	u8 src_mac[ETH_ALEN];
+-	u16 vlan;
++	u32 dest_mac_hi;
++
++	u16 src_mac_lo;
++	u16 dest_mac_lo;
+ 
+-	struct {} key_end;
++	u32 src_mac_hi;
+ 
+ 	u32 ib2;
+ 
++	u32 _rsv[5];
++
++	u32 udf_tsid;
+ 	struct mtk_foe_mac_info l2;
+ };
+ 
+@@ -340,6 +351,12 @@ struct mtk_foe_accounting {
+ 	u64	packets;
+ };
+ 
++/* Software ownership for each natflow hardware slot, protected by mib_lock. */
++struct mtk_ppe_wed_flow {
++	s8 tx_index, rx_index;
++	u16 tx_wcid, rx_wcid;
++};
++
+ struct mtk_ppe {
+ 	struct mtk_eth *eth;
+ 	struct device *dev;
+@@ -348,6 +365,10 @@ struct mtk_ppe {
+ 	char dirname[5];
+ 	bool accounting;
+ 
++	struct mtk_ppe_wed_flow *wed_flows;
++	struct timer_list ag_timer;
++	struct mtk_ppe_account_group *account_groups;
++	u32 ag_generation;
+ 	void *foe_table;
+ 	dma_addr_t foe_phys;
+ 
+@@ -358,10 +379,24 @@ struct mtk_ppe {
+ 	struct hlist_head *foe_flow;
+ 
+ 	struct rhashtable l2_flows;
++	/* Serialize MIB queries with slot invalidation and reuse. */
++	spinlock_t mib_lock;
++};
+ 
+-	void *acct_table;
++struct mtk_ppe_account_group {
++	struct mtk_foe_accounting count;
++	u32 speed_bytes[4];
++	u32 speed_packets[4];
++	u32 generation;
++	u16 hash;
++	bool reporting;
+ };
+ 
++void mtk_ppe_account_group_read(struct mtk_ppe *ppe, u32 id,
++				struct mtk_foe_accounting *diff);
++void mtk_foe_entry_clear_locked(struct mtk_ppe *ppe, u16 hash);
++int mtk_ppe_read_mib(struct mtk_ppe *ppe, unsigned int hash, struct mtk_foe_accounting *diff);
++
+ struct mtk_ppe *mtk_ppe_init(struct mtk_eth *eth, void __iomem *base, int index);
+ 
+ void mtk_ppe_deinit(struct mtk_eth *eth);
+@@ -371,33 +406,21 @@ int mtk_ppe_stop(struct mtk_ppe *ppe);
+ int mtk_ppe_prepare_reset(struct mtk_ppe *ppe);
+ struct mtk_foe_accounting *mtk_ppe_mib_entry_read(struct mtk_ppe *ppe, u16 index);
+ 
+-void __mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
+-			 int rx_wed_index, u16 rx_wcid);
++#define MTK_PPE_ACCOUNT_GROUPS 64
+ 
+-static inline void
+-mtk_ppe_check_skb(struct mtk_ppe *ppe, struct sk_buff *skb, u16 hash,
+-		  int rx_wed_index, u16 rx_wcid)
++static inline struct mtk_ppe_account_group *
++mtk_ppe_account_group_get(struct mtk_ppe *ppe, u32 idx)
+ {
+-	u16 now, diff;
+-
+-	if (!ppe)
+-		return;
+-
+-	if (hash > MTK_PPE_HASH_MASK)
+-		return;
+-
+-	now = (u16)jiffies;
+-	diff = now - ppe->foe_check_time[hash];
+-	if (diff < HZ / 10)
+-		return;
+-
+-	ppe->foe_check_time[hash] = now;
+-	__mtk_ppe_check_skb(ppe, skb, hash, rx_wed_index, rx_wcid);
++	if (!ppe->account_groups || !idx || idx >= MTK_PPE_ACCOUNT_GROUPS)
++		return NULL;
++	return &ppe->account_groups[idx];
+ }
++u32 *mtk_foe_entry_ib2(struct mtk_eth *eth, struct mtk_foe_entry *entry);
+ 
+ int mtk_foe_entry_prepare(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 			  int type, int l4proto, u8 pse_port, u8 *src_mac,
+ 			  u8 *dest_mac);
++int mtk_foe_entry_clear_ttl(struct mtk_eth *eth, struct mtk_foe_entry *entry);
+ int mtk_foe_entry_set_pse_port(struct mtk_eth *eth,
+ 			       struct mtk_foe_entry *entry, u8 port);
+ int mtk_foe_entry_set_ipv4_tuple(struct mtk_eth *eth,
+@@ -419,12 +442,13 @@ int mtk_foe_entry_set_wdma(struct mtk_et
+ 			   bool amsdu_en);
+ int mtk_foe_entry_set_queue(struct mtk_eth *eth, struct mtk_foe_entry *entry,
+ 			    unsigned int queue);
+-int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
+-void mtk_foe_entry_clear(struct mtk_ppe *ppe, struct mtk_flow_entry *entry);
+-void mtk_foe_entry_unbind(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+-			  bool rx, const struct mtk_flow_match *match);
+-int mtk_foe_entry_flow_idle(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+-			    bool rx, const struct mtk_flow_match *match);
++int mtk_foe_entry_clear_queue(struct mtk_eth *eth, struct mtk_foe_entry *entry);
++void mtk_foe_entry_clear(struct mtk_ppe *ppe, u16 hash);
++int mtk_foe_entry_commit(struct mtk_ppe *ppe, struct mtk_foe_entry *entry,
++                         u16 timestamp, u32 orig_hash,
++                         const struct mtk_ppe_wed_flow *wed);
++int mtk_ppe_wed_flow_update(struct mtk_ppe *ppe, int wed_index, u16 wcid,
++                            const struct mtk_flow_match *match, bool idle);
+ int mtk_ppe_debugfs_init(struct mtk_ppe *ppe, int index);
+ void mtk_foe_entry_get_stats(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
+ 			     int *idle);
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_debugfs.c
+@@ -83,7 +83,6 @@ mtk_ppe_debugfs_foe_show(struct seq_file
+ 		struct mtk_foe_entry *entry = mtk_foe_get_entry(ppe, i);
+ 		struct mtk_foe_mac_info *l2;
+ 		struct mtk_flow_addr_info ai = {};
+-		struct mtk_foe_accounting *acct;
+ 		unsigned char h_source[ETH_ALEN];
+ 		unsigned char h_dest[ETH_ALEN];
+ 		int type, state;
+@@ -97,8 +96,6 @@ mtk_ppe_debugfs_foe_show(struct seq_file
+ 		if (bind && state != MTK_FOE_STATE_BIND)
+ 			continue;
+ 
+-		acct = mtk_ppe_mib_entry_read(ppe, i);
+-
+ 		type = mtk_get_ib1_pkt_type(ppe->eth, entry->ib1);
+ 		seq_printf(m, "%05x %s %7s", i,
+ 			   mtk_foe_entry_state_str(state),
+@@ -157,11 +154,9 @@ mtk_ppe_debugfs_foe_show(struct seq_file
+ 		*((__be16 *)&h_dest[4]) = htons(l2->dest_mac_lo);
+ 
+ 		seq_printf(m, " eth=%pM->%pM etype=%04x"
+-			      " vlan=%d,%d ib1=%08x ib2=%08x"
+-			      " packets=%llu bytes=%llu\n",
++			      " vlan=%d,%d ib1=%08x ib2=%08x\n",
+ 			   h_source, h_dest, ntohs(l2->etype),
+-			   l2->vlan1, l2->vlan2, entry->ib1, ib2,
+-			   acct ? acct->packets : 0, acct ? acct->bytes : 0);
++			   l2->vlan1, l2->vlan2, entry->ib1, ib2);
+ 	}
+ 
+ 	return 0;
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_regs.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_regs.h
+@@ -38,6 +38,11 @@
+ #define MTK_PPE_FLOW_CFG_IP4_HASH_FLOW_LABEL	BIT(18)
+ #define MTK_PPE_FLOW_CFG_IP4_HASH_GRE_KEY	BIT(19)
+ #define MTK_PPE_FLOW_CFG_IP6_HASH_GRE_KEY	BIT(20)
++#define MTK_PPE_FLOW_CFG_IP4_MAPE		BIT(21)
++#define MTK_PPE_FLOW_CFG_IP4_MAPT		BIT(22)
++#define MTK_PPE_FLOW_CFG_IP6_NAT		BIT(23)
++#define MTK_PPE_FLOW_CFG_IP6_NAPT		BIT(24)
++#define MTK_PPE_FLOW_CFG_CS0_RM_ALL_IP6_IP	BIT(25)
+ 
+ #define MTK_PPE_IP_PROTO_CHK			0x208
+ #define MTK_PPE_IP_PROTO_CHK_IPV4		GENMASK(15, 0)
+@@ -169,6 +174,14 @@ enum {
+ #define MTK_PPE_MIB_CACHE_CTL_EN		BIT(0)
+ #define MTK_PPE_MIB_CACHE_CTL_FLUSH		BIT(2)
+ 
++#define MTK_PPE_SB_FIFO_DBG			0x370
++#define MTK_PPE_SB_MED_FULL_DRP_EN		BIT(11)
++
+ #define MTK_PPE_SBW_CTRL			0x374
+ 
++#define MTK_PPE_MIB_CAH_TAG_SRH			0X354
++#define MTK_PPE_MIB_CAH_LINE_RW			0X358
++#define MTK_PPE_MIB_CAH_WDATA			0X35c
++#define MTK_PPE_MIB_CAH_RDATA			0X360
++
+ #endif
+--- a/drivers/net/ethernet/mediatek/mtk_wed.c
++++ b/drivers/net/ethernet/mediatek/mtk_wed.c
+@@ -2005,24 +2005,34 @@ mtk_wed_wdma_tx_ring_setup(struct mtk_we
+ 	return 0;
+ }
+ 
+-static void
++static bool
+ mtk_wed_ppe_check(struct mtk_wed_device *dev, struct sk_buff *skb,
+-		  u32 reason, u32 hash, u16 wcid)
++                  u32 reason, u32 hash, u16 wcid)
+ {
+ 	struct mtk_eth *eth = dev->hw->eth;
+ 	struct ethhdr *eh;
+ 
+ 	if (!skb)
+-		return;
++		return false;
++
++	switch (reason) {
++	case MTK_PPE_CPU_REASON_KEEPALIVE_UC_OLD_HDR:
++	case MTK_PPE_CPU_REASON_KEEPALIVE_MC_NEW_HDR:
++	case MTK_PPE_CPU_REASON_KEEPALIVE_DUP_OLD_HDR:
++		mtk_offload_keepalive(eth, dev->hw->index, hash);
++		return true;
++	case MTK_PPE_CPU_REASON_PACKET_SAMPLING:
++		return true;
++	}
+ 
+ 	if (reason != MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-		return;
++		return false;
+ 
+ 	skb_set_mac_header(skb, 0);
+ 	eh = eth_hdr(skb);
+ 	skb->protocol = eh->h_proto;
+-	mtk_ppe_check_skb(eth->ppe[dev->hw->index], skb, hash, dev->hw->index,
+-			  wcid);
++	/* natflow binds both directions and records WCIDs from forward paths. */
++	return false;
+ }
+ 
+ static void
+@@ -2750,6 +2760,33 @@ out:
+ 	return ret;
+ }
+ 
++int mtk_wed_flow_add_nolock(int index)
++{
++	struct mtk_wed_hw *hw = hw_list[index];
++	int ret = 0;
++
++	if (!hw || !hw->wed_dev) {
++		ret = -ENODEV;
++		goto out;
++	}
++
++	if (!hw->wed_dev->wlan.offload_enable)
++		goto out;
++
++	if (hw->num_flows) {
++		hw->num_flows = 1;
++		goto out;
++	}
++
++	ret = hw->wed_dev->wlan.offload_enable(hw->wed_dev);
++	if (!ret)
++		hw->num_flows++;
++	mtk_wed_set_ext_int(hw->wed_dev, true);
++
++out:
++	return ret;
++}
++
+ void mtk_wed_flow_remove(int index)
+ {
+ 	struct mtk_wed_hw *hw = hw_list[index];
+@@ -2772,6 +2809,7 @@ out:
+ 	mutex_unlock(&hw_lock);
+ }
+ 
++#if 0
+ static int
+ mtk_wed_setup_tc_block_cb(enum tc_setup_type type, void *type_data, void *cb_priv)
+ {
+@@ -2865,6 +2903,24 @@ mtk_wed_setup_tc(struct mtk_wed_device *
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}
++}
++#endif
++static int
++mtk_wed_setup_tc(struct mtk_wed_device *wed, struct net_device *dev,
++		 enum tc_setup_type type, void *type_data)
++{
++	struct mtk_wed_hw *hw = wed->hw;
++
++	if (mtk_wed_is_v1(hw))
++		return -EOPNOTSUPP;
++
++	switch (type) {
++	case TC_SETUP_BLOCK:
++	case TC_SETUP_FT:
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
+ }
+ 
+ void mtk_wed_add_hw(struct device_node *np, struct mtk_eth *eth,
+--- a/drivers/net/ethernet/mediatek/mtk_wed.h
++++ b/drivers/net/ethernet/mediatek/mtk_wed.h
+@@ -184,6 +184,7 @@ void mtk_wed_add_hw(struct device_node *
+ 		    int index);
+ void mtk_wed_exit(void);
+ int mtk_wed_flow_add(int index);
++int mtk_wed_flow_add_nolock(int index);
+ void mtk_wed_flow_remove(int index);
+ int mtk_wed_flow_prio(int index, u16 wcid, const struct cfg80211_flow_info *info,
+ 		      int dscp, u8 *prio);
+@@ -204,6 +205,10 @@ static inline int mtk_wed_flow_add(int i
+ {
+ 	return -EINVAL;
+ }
++static inline int mtk_wed_flow_add_nolock(int index)
++{
++	return -EINVAL;
++}
+ static inline void mtk_wed_flow_remove(int index)
+ {
+ }
+--- a/drivers/net/ppp/ppp_generic.c
++++ b/drivers/net/ppp/ppp_generic.c
+@@ -55,6 +55,8 @@
+ #include <net/net_namespace.h>
+ #include <net/netns/generic.h>
+ 
++#include <net/netfilter/nf_flow_table.h>
++
+ #define PPP_VERSION	"2.4.2"
+ 
+ /*
+@@ -1620,6 +1622,36 @@ static int ppp_fill_forward_path(struct
+ 	return chan->ops->fill_forward_path(ctx, path, chan);
+ }
+ 
++static int ppp_flow_offload_check(flow_offload_hw_path_t *path)
++{
++	struct ppp *ppp = netdev_priv(path->dev);
++	struct ppp_channel *chan;
++	struct channel *pch;
++	int ret = -ENODEV;
++
++	/* A lower STOP may sleep waiting for network readers. */
++	if ((ppp->flags & SC_MULTILINK) || (path->flags & FLOW_OFFLOAD_PATH_STOP))
++		return -EOPNOTSUPP;
++
++	rcu_read_lock();
++	pch = list_first_or_null_rcu(&ppp->channels, struct channel, clist);
++	if (!pch)
++		goto out;
++
++	chan = READ_ONCE(pch->chan);
++	if (!chan)
++		goto out;
++
++	ret = -EOPNOTSUPP;
++	if (!chan->ops->flow_offload_check)
++		goto out;
++
++	ret = chan->ops->flow_offload_check(chan, path);
++out:
++	rcu_read_unlock();
++	return ret;
++}
++
+ static const struct net_device_ops ppp_netdev_ops = {
+ 	.ndo_init	 = ppp_dev_init,
+ 	.ndo_uninit      = ppp_dev_uninit,
+@@ -1627,6 +1659,7 @@ static const struct net_device_ops ppp_n
+ 	.ndo_siocdevprivate = ppp_net_siocdevprivate,
+ 	.ndo_get_stats64 = ppp_get_stats64,
+ 	.ndo_fill_forward_path = ppp_fill_forward_path,
++	.ndo_flow_offload_check = ppp_flow_offload_check,
+ };
+ 
+ static const struct device_type ppp_type = {
+--- a/drivers/net/ppp/pppoe.c
++++ b/drivers/net/ppp/pppoe.c
+@@ -73,6 +73,8 @@
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
+ 
++#include <net/netfilter/nf_flow_table.h>
++
+ #include <linux/nsproxy.h>
+ #include <net/net_namespace.h>
+ #include <net/netns/generic.h>
+@@ -1001,9 +1003,32 @@ static int pppoe_fill_forward_path(struc
+ 	return 0;
+ }
+ 
++static int pppoe_flow_offload_check(struct ppp_channel *chan,
++				    flow_offload_hw_path_t *path)
++{
++	struct sock *sk = chan->private;
++	struct pppox_sock *po = pppox_sk(sk);
++	flow_offload_hw_path_t lower = *path;
++
++	lower.dev = READ_ONCE(po->pppoe_dev);
++	if (sock_flag(sk, SOCK_DEAD) || !(READ_ONCE(sk->sk_state) & PPPOX_CONNECTED) ||
++	    !lower.dev)
++		return -ENODEV;
++	if (path->flags & FLOW_OFFLOAD_PATH_PPPOE)
++		return -EEXIST;
++
++	/* The netdevice notifier also uses this flag to identify a PPPoE session. */
++	path->flags |= FLOW_OFFLOAD_PATH_PPPOE;
++	lower.flags = path->flags;
++	lower.pppoe_sid = be16_to_cpu(po->num);
++	ether_addr_copy(lower.eth_dest, po->pppoe_pa.remote);
++	return flow_offload_check_lower(path, &lower);
++}
++
+ static const struct ppp_channel_ops pppoe_chan_ops = {
+ 	.start_xmit = pppoe_xmit,
+ 	.fill_forward_path = pppoe_fill_forward_path,
++	.flow_offload_check = pppoe_flow_offload_check,
+ };
+ 
+ static int pppoe_recvmsg(struct socket *sock, struct msghdr *m,
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -92,6 +92,25 @@ void netdev_set_default_ethtool_ops(stru
+ 				    const struct ethtool_ops *ops);
+ void netdev_sw_irq_coalesce_default_on(struct net_device *dev);
+ 
++#define NATFLOW_OFFLOAD_HWNAT_FAKE
++struct flow_offload_fake;
++struct flow_offload_tuple_fake;
++struct flow_offload_hw_path_fake;
++enum flow_offload_type_fake {
++	FLOW_OFFLOAD_ADD        = 0,
++	FLOW_OFFLOAD_DEL,
++};
++
++typedef struct flow_offload_fake flow_offload_t;
++typedef struct flow_offload_tuple_fake flow_offload_tuple_t;
++typedef struct flow_offload_hw_path_fake flow_offload_hw_path_t;
++typedef enum flow_offload_type_fake flow_offload_type_t;
++
++extern int (*flow_offload_add_extdev)(flow_offload_type_t type,
++		flow_offload_t *flow,
++		flow_offload_hw_path_t *src,
++		flow_offload_hw_path_t *dest);
++
+ /* Backlog congestion levels */
+ #define NET_RX_SUCCESS		0	/* keep 'em coming, baby */
+ #define NET_RX_DROP		1	/* packet dropped */
+@@ -1614,6 +1633,11 @@ struct net_device_ops {
+ 	int			(*ndo_bridge_dellink)(struct net_device *dev,
+ 						      struct nlmsghdr *nlh,
+ 						      u16 flags);
++	int			(*ndo_flow_offload_check)(flow_offload_hw_path_t *path);
++	int			(*ndo_flow_offload)(flow_offload_type_t type,
++						    flow_offload_t *flow,
++						    flow_offload_hw_path_t *src,
++						    flow_offload_hw_path_t *dest);
+ 	int			(*ndo_change_carrier)(struct net_device *dev,
+ 						      bool new_carrier);
+ 	int			(*ndo_get_phys_port_id)(struct net_device *dev,
+--- a/include/linux/ppp_channel.h
++++ b/include/linux/ppp_channel.h
+@@ -33,6 +33,7 @@ struct ppp_channel_ops {
+ 	int	(*fill_forward_path)(struct net_device_path_ctx *,
+ 				     struct net_device_path *,
+ 				     const struct ppp_channel *);
++	int	(*flow_offload_check)(struct ppp_channel *, flow_offload_hw_path_t *);
+ };
+ 
+ struct ppp_channel {
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -9,6 +9,7 @@
+ #include <linux/netfilter.h>
+ #include <linux/netfilter/nf_conntrack_tuple_common.h>
+ #include <net/flow_offload.h>
++#include <net/natflow.h>
+ #include <net/dst.h>
+ #include <linux/if_pppox.h>
+ #include <linux/ppp_defs.h>
+--- a/net/8021q/vlan_dev.c
++++ b/net/8021q/vlan_dev.c
+@@ -28,6 +28,7 @@
+ #include <net/arp.h>
+ #include <net/macsec.h>
+ #include <net/netdev_lock.h>
++#include <net/netfilter/nf_flow_table.h>
+ 
+ #include "vlan.h"
+ #include "vlanproc.h"
+@@ -1012,6 +1013,24 @@ static const struct macsec_ops macsec_of
+ 
+ #endif
+ 
++static int vlan_dev_flow_offload_check(flow_offload_hw_path_t *path)
++{
++	struct vlan_dev_priv *vlan = vlan_dev_priv(path->dev);
++	flow_offload_hw_path_t lower = *path;
++
++	if (path->flags & FLOW_OFFLOAD_PATH_VLAN)
++		return -EEXIST;
++
++	lower.flags |= FLOW_OFFLOAD_PATH_VLAN;
++	/* DEL carries the original and reply FOE indices in these fields. */
++	if (!(path->flags & FLOW_OFFLOAD_PATH_DEL)) {
++		lower.vlan_proto = vlan->vlan_proto;
++		lower.vlan_id = vlan->vlan_id;
++	}
++	lower.dev = vlan->real_dev;
++	return flow_offload_check_lower(path, &lower);
++}
++
+ static const struct ethtool_ops vlan_ethtool_ops = {
+ 	.get_link_ksettings	= vlan_ethtool_get_link_ksettings,
+ 	.get_drvinfo	        = vlan_ethtool_get_drvinfo,
+@@ -1051,6 +1070,7 @@ static const struct net_device_ops vlan_
+ 	.ndo_fix_features	= vlan_dev_fix_features,
+ 	.ndo_get_iflink		= vlan_dev_get_iflink,
+ 	.ndo_fill_forward_path	= vlan_dev_fill_forward_path,
++	.ndo_flow_offload_check = vlan_dev_flow_offload_check,
+ 	.ndo_hwtstamp_get	= vlan_hwtstamp_get,
+ 	.ndo_hwtstamp_set	= vlan_hwtstamp_set,
+ };
+--- a/net/bridge/br_device.c
++++ b/net/bridge/br_device.c
+@@ -14,6 +14,7 @@
+ #include <linux/ethtool.h>
+ #include <linux/list.h>
+ #include <linux/netfilter_bridge.h>
++#include <net/netfilter/nf_flow_table.h>
+ 
+ #include <linux/uaccess.h>
+ #include <net/netdev_lock.h>
+@@ -430,6 +431,39 @@ static int br_fill_forward_path(struct n
+ 	return 0;
+ }
+ 
++static int br_flow_offload_check(flow_offload_hw_path_t *path)
++{
++	struct net_device_path_ctx ctx = { .dev = path->dev };
++	struct net_device_path hop = {};
++	flow_offload_hw_path_t lower = *path;
++	int err;
++
++	if (!(path->flags & FLOW_OFFLOAD_PATH_ETHERNET))
++		return -EINVAL;
++	if (path->flags & (FLOW_OFFLOAD_PATH_DEL | FLOW_OFFLOAD_PATH_STOP))
++		return -EOPNOTSUPP;
++
++	ether_addr_copy(ctx.daddr, path->eth_dest);
++	if (path->flags & FLOW_OFFLOAD_PATH_VLAN) {
++		ctx.vlan[0].id = path->vlan_id;
++		ctx.vlan[0].proto = path->vlan_proto;
++		ctx.num_vlans = 1;
++	}
++	rcu_read_lock();
++	err = br_fill_forward_path(&ctx, &hop);
++	if (!err) {
++		/* The caller only retains the lower device and DSA port. */
++		if (hop.bridge.vlan_mode == DEV_PATH_BR_VLAN_KEEP) {
++			lower.dev = (struct net_device *)ctx.dev;
++			err = flow_offload_check_lower(path, &lower);
++		} else {
++			err = -EOPNOTSUPP;
++		}
++	}
++	rcu_read_unlock();
++	return err;
++}
++
+ static const struct ethtool_ops br_ethtool_ops = {
+ 	.get_drvinfo		 = br_getinfo,
+ 	.get_link		 = ethtool_op_get_link,
+@@ -471,6 +505,7 @@ static const struct net_device_ops br_ne
+ 	.ndo_bridge_dellink	 = br_dellink,
+ 	.ndo_features_check	 = passthru_features_check,
+ 	.ndo_fill_forward_path	 = br_fill_forward_path,
++	.ndo_flow_offload_check  = br_flow_offload_check,
+ };
+ 
+ static const struct device_type br_type = {
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -442,6 +442,12 @@ static void unlist_netdevice(struct net_
+ 	dev_base_seq_inc(dev_net(dev));
+ }
+ 
++int (*flow_offload_add_extdev)(flow_offload_type_t type,
++		flow_offload_t *flow,
++		flow_offload_hw_path_t *src,
++		flow_offload_hw_path_t *dest) = NULL;
++EXPORT_SYMBOL(flow_offload_add_extdev);
++
+ /*
+  *	Our notifier list
+  */
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -22,6 +22,8 @@
+ #include <net/dcbnl.h>
+ #include <linux/netpoll.h>
+ #include <linux/string.h>
++#include <linux/dsa/8021q.h>
++#include <net/netfilter/nf_flow_table.h>
+ 
+ #include "conduit.h"
+ #include "dsa.h"
+@@ -2601,6 +2603,46 @@ static int dsa_user_hwtstamp_set(struct
+ 	return ds->ops->port_hwtstamp_set(ds, dp->index, cfg, extack);
+ }
+ 
++static int dsa_flow_offload_check(flow_offload_hw_path_t *path)
++{
++	struct net_device *dev = path->dev;
++	struct dsa_port *dp;
++	flow_offload_hw_path_t lower = *path;
++
++	if (!(path->flags & FLOW_OFFLOAD_PATH_ETHERNET))
++		return -EINVAL;
++
++	dp = dsa_user_to_port(dev);
++	/* Validate before changing dev: some callers only inspect the path. */
++	switch (dp->cpu_dp->tag_ops->proto) {
++	case DSA_TAG_PROTO_MXL862_8021Q:
++		if (!dp->index || dp->index > 16)
++			return -EOPNOTSUPP;
++		/* The outer VID's top two bits are always 11. */
++		lower.dsa_port = ((dsa_tag_8021q_standalone_vid(dp) & 0x3ff) << 5) |
++				 dp->index;
++		break;
++#if IS_ENABLED(CONFIG_NET_DSA_TAG_YT922X)
++	case DSA_TAG_PROTO_YT922X_4B:
++		/* The software tagger supplies access-port PVIDs. */
++		if (dsa_port_is_vlan_filtering(dp) || dp->index > 8)
++			return -EOPNOTSUPP;
++		lower.dsa_port = dp->index;
++		break;
++#endif
++	case DSA_TAG_PROTO_MTK:
++		if (dp->index >= 32)
++			return -EOPNOTSUPP;
++		lower.dsa_port = dp->index;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++	lower.dev = dsa_user_to_conduit(dev);
++	lower.flags |= FLOW_OFFLOAD_PATH_DSA;
++	return flow_offload_check_lower(path, &lower);
++}
++
+ static const struct net_device_ops dsa_user_netdev_ops = {
+ 	.ndo_open		= dsa_user_open,
+ 	.ndo_stop		= dsa_user_close,
+@@ -2622,6 +2664,7 @@ static const struct net_device_ops dsa_u
+ 	.ndo_vlan_rx_kill_vid	= dsa_user_vlan_rx_kill_vid,
+ 	.ndo_change_mtu		= dsa_user_change_mtu,
+ 	.ndo_fill_forward_path	= dsa_user_fill_forward_path,
++	.ndo_flow_offload_check  = dsa_flow_offload_check,
+ 	.ndo_hwtstamp_get	= dsa_user_hwtstamp_get,
+ 	.ndo_hwtstamp_set	= dsa_user_hwtstamp_set,
+ };
+--- a/include/linux/soc/mediatek/mtk_wed.h
++++ b/include/linux/soc/mediatek/mtk_wed.h
+@@ -8,6 +8,10 @@
+ #include <linux/skbuff.h>
+ #include <linux/netdevice.h>
+ 
++/* ppe_check returns true for control copies the caller must drop. */
++#define MTK_WED_PPE_CHECK_RETURNS_BOOL
++#define MTK_WED_PPE_CHECK_HAS_WCID
++
+ #define MTK_WED_TX_QUEUES		2
+ #define MTK_WED_RX_QUEUES		2
+ #define MTK_WED_RX_PAGE_QUEUES		3
+@@ -207,7 +211,7 @@ struct mtk_wed_ops {
+ 	int (*msg_update)(struct mtk_wed_device *dev, int cmd_id,
+ 			  void *data, int len);
+ 	void (*detach)(struct mtk_wed_device *dev);
+-	void (*ppe_check)(struct mtk_wed_device *dev, struct sk_buff *skb,
++	bool (*ppe_check)(struct mtk_wed_device *dev, struct sk_buff *skb,
+ 			  u32 reason, u32 hash, u16 wcid);
+ 
+ 	void (*stop)(struct mtk_wed_device *dev);
+@@ -335,8 +339,7 @@ static inline bool mtk_wed_device_active
+ #define mtk_wed_device_irq_get(_dev, _mask) 0
+ #define mtk_wed_device_irq_set_mask(_dev, _mask) do {} while (0)
+ #define mtk_wed_device_rx_ring_setup(_dev, _ring, _regs, _reset) -ENODEV
+-#define mtk_wed_device_ppe_check(_dev, _skb, _reason, _hash, _wcid) \
+-	do {} while (0)
++#define mtk_wed_device_ppe_check(_dev, _skb, _reason, _hash, _wcid) false
+ #define mtk_wed_device_update_msg(_dev, _id, _msg, _len) -ENODEV
+ #define mtk_wed_device_stop(_dev) do {} while (0)
+ #define mtk_wed_device_dma_reset(_dev) do {} while (0)
