@@ -1,0 +1,42 @@
+Subject: fw4: run hotplug update and fallback reload in the background
+
+diff --git a/root/etc/hotplug.d/iface/20-firewall b/root/etc/hotplug.d/iface/20-firewall
+index c5264cd..ec3a5b8 100644
+--- a/root/etc/hotplug.d/iface/20-firewall
++++ b/root/etc/hotplug.d/iface/20-firewall
+@@ -17,12 +17,14 @@ has_zone || exit 0
+ # The kernel does not notice that an interface came up with another PPPoE
+ # session or that the gateway changed, and keeps sending the offloaded flows
+ # the old way. A reload ends them with the flowtable, an update keeps it.
+-rc=1
+-if [ "$ACTION" = ifupdate -a -z "$IFUPDATE_ROUTES" ]; then
+-	fw4 -q update
+-	rc=$?
+-	[ $rc = 0 ] && exit 0
+-fi
++{
++	rc=1
++	if [ "$ACTION" = ifupdate -a -z "$IFUPDATE_ROUTES" ]; then
++		fw4 -q update
++		rc=$?
++		[ $rc = 0 ] && exit 0
++	fi
+ 
+-logger -t firewall "Reloading firewall due to $ACTION of $INTERFACE ($DEVICE)"
+-[ $rc = 2 ] || fw4 -q reload
++	logger -t firewall "Reloading firewall due to $ACTION of $INTERFACE ($DEVICE)"
++	[ $rc = 2 ] || fw4 -q reload
++} &
+diff --git a/tests/lib/fw4-shell b/tests/lib/fw4-shell
+index 5c5109b..704a885 100755
+--- a/tests/lib/fw4-shell
++++ b/tests/lib/fw4-shell
+@@ -112,7 +112,7 @@ var_full() {
+ }
+ 
+ hotplug() {
+-	( export "$@"; . "$T/20-firewall" )
++	( export "$@"; . "$T/20-firewall"; wait )
+ }
+ 
+ trigger() {

@@ -1,0 +1,114 @@
+From: Chen Minqiang <ptpt52@gmail.com>
+Subject: [PATCH] fw4: run custom scripts and preserve startup failures
+
+Run the optional custom include outside the firewall lock after a successful
+load. An update can now reload the ruleset itself and must keep exit code 2
+so hotplug does not reload a second time.
+
+Co-authored-by: PTPT52.AI <ptpt52@gmail.com>
+
+diff --git a/root/sbin/fw4 b/root/sbin/fw4
+index e46e49c..05c90a2 100755
+--- a/root/sbin/fw4
++++ b/root/sbin/fw4
+@@ -34,7 +34,12 @@ snapshot() {
+ 	done
+ }
+ 
++custom_include() {
++	[ ! -f /etc/firewall.include ] || sh /etc/firewall.include
++}
++
+ start() {
++	local rc=0
+ 	{
+ 		flock -x 1000
+ 
+@@ -55,12 +60,15 @@ start() {
+ 		rm -f $LOADED
+ 
+ 		ACTION=start \
+-			utpl -S $MAIN | nft $VERBOSE -f $STDIN &&
+-			snapshot >$LOADED
++			utpl -S $MAIN | nft $VERBOSE -f $STDIN || rc=$?
++		[ $rc != 0 ] || snapshot >$LOADED
+ 
+ 		ACTION=includes \
+ 			utpl -S $MAIN
+-	} 1000>$LOCK
++	} 1000>$LOCK || return $?
++
++	[ $rc = 0 ] || return $rc
++	custom_include
+ }
+ 
+ print() {
+@@ -134,8 +142,11 @@ refresh() {
+ 		esac
+ 
+ 		rm -f $NEXT
+-		return $rc
+-	} 1000>$LOCK
++	} 1000>$LOCK || return $?
++
++	# An update that loaded the full ruleset must still report a reload.
++	[ $rc != 2 ] || custom_include
++	return $rc
+ }
+ 
+ reload_sets() {
+diff --git a/tests/08_scripts/04_custom_include b/tests/08_scripts/04_custom_include
+new file mode 100644
+index 0000000..13b4eff
+--- /dev/null
++++ b/tests/08_scripts/04_custom_include
+@@ -0,0 +1,35 @@
++The custom script runs after a successful load, including the full reload
++performed by update. A device-only refresh keeps the existing rules.
++
++-- Testcase --
++{%
++	print(mocklib.run(`tests/lib/fw4-shell ${MOCK_SEARCH_PATH[0]}/scenario.sh`));
++%}
++-- End --
++
++-- File scenario.sh --
++table "table inet fw4 { loaded }"
++fw4 -q start
++echo "no include: $?"
++echo 'echo custom' >"$T/firewall.include"
++fw4 -q reload
++echo "reload: $?"
++fw4 -q update
++echo "unchanged: $?"
++answer update 2
++fw4 -q update
++echo "updated: $?"
++nft_fails
++fw4 -q reload
++echo "failed: $?"
++-- End --
++
++-- Expect stdout --
++no include: 0
++custom
++reload: 0
++unchanged: 0
++custom
++updated: 2
++failed: 1
++-- End --
+diff --git a/tests/lib/fw4-shell b/tests/lib/fw4-shell
+index babbcca..5c5109b 100755
+--- a/tests/lib/fw4-shell
++++ b/tests/lib/fw4-shell
+@@ -75,7 +75,8 @@ case "$*" in
+ 	echo "nft $*" >>"$T/calls" ;;
+ esac'
+ 
+-sed -e "1s|.*|#!/usr/bin/env bash|" -e "s|/var/run|$T/run|g" root/sbin/fw4 >"$T/bin/fw4"
++sed -e "1s|.*|#!/usr/bin/env bash|" -e "s|/var/run|$T/run|g" \
++	-e "s|/etc/firewall.include|$T/firewall.include|g" root/sbin/fw4 >"$T/bin/fw4"
+ chmod +x "$T/bin/fw4"
+ sed -e "s|/etc/init.d/firewall|firewall-init|g" root/etc/hotplug.d/iface/20-firewall >"$T/20-firewall"
+ 
