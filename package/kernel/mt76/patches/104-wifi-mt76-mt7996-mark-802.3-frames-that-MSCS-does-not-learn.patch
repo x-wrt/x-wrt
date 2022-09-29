@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Mon, 7 Dec 2026 11:09:41 +0100
+Subject: [PATCH] wifi: mt76: mt7996: mark the 802.3 frames that MSCS does not
+ learn
+
+With RX header translation, mac80211 gets an 802.3 frame and learns an
+MSCS flow from its skb->priority alone. A non-QoS Data frame and a No
+Ack frame of the station thus set the user priority of a flow, which
+802.11-2024 does not allow.
+
+Mark such a frame, and a frame of a traffic stream, with no_flow_learn
+from the Frame Control and QoS Control fields of RXD group 4. A
+translated frame without group 4 has no such fields and stays unmarked.
+
+Fixes: 2b926d2d7776 ("wifi: mt76: mt7996: support SCS and MSCS")
+Link: https://github.com/openwrt/mt76/commit/7c9daa3ce867bf671572fdde97364ef8cc3a78de
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+ mac80211.c   |  1 +
+ mt76.h       |  1 +
+ mt7996/mac.c | 12 ++++++++++++
+ 3 files changed, 14 insertions(+)
+
+diff --git a/mac80211.c b/mac80211.c
+index a12f5154..a0f7180e 100644
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1410,6 +1410,7 @@ mt76_rx_convert(struct mt76_dev *dev, struct sk_buff *skb,
+ 	status->rate_idx = mstat.rate_idx;
+ 	status->nss = mstat.nss;
+ 	status->band = mstat.band;
++	status->no_flow_learn = mstat.no_flow_learn;
+ 	status->chains = mstat.chains;
+ 	status->ampdu_reference = mstat.ampdu_ref;
+ 	status->device_timestamp = mstat.timestamp;
+diff --git a/mt76.h b/mt76.h
+index 7c7aa3fe..c5825bc3 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -786,6 +786,7 @@ struct mt76_rx_status {
+ 
+ 	u8 phy_idx:2;
+ 	u8 aggr:1;
++	u8 no_flow_learn:1;
+ 	u8 qos_ctl;
+ 	u16 seqno;
+ 
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 142bb1ef..892d88a8 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -444,6 +444,15 @@ mt7996_wed_check_ppe(struct mt7996_dev *dev, struct mt76_queue *q,
+ #endif
+ }
+ 
++static bool mt7996_mac_rx_no_flow_learn(__le16 fc, u8 qos_ctl)
++{
++	u8 ack_policy = qos_ctl & IEEE80211_QOS_CTL_ACK_POLICY_MASK;
++
++	return !ieee80211_is_data_qos(fc) ||
++	       (qos_ctl & IEEE80211_QOS_CTL_TID_MASK) >= IEEE80211_NUM_UPS ||
++	       ack_policy == IEEE80211_QOS_CTL_ACK_POLICY_NOACK;
++}
++
+ static int
+ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
+ 		   struct sk_buff *skb, u32 *info)
+@@ -730,6 +739,9 @@ mt7996_mac_fill_rx(struct mt7996_dev *dev, enum mt76_rxq_id q,
+ 		skb_set_mac_header(skb, (unsigned char *)hdr - skb->data);
+ 	} else {
+ 		status->flag |= RX_FLAG_8023;
++		if (rxd1 & MT_RXD1_NORMAL_GROUP_4)
++			status->no_flow_learn =
++				mt7996_mac_rx_no_flow_learn(fc, qos_ctl);
+ 		if (mt7996_wed_check_ppe(dev, &dev->mt76.q_rx[q], msta, skb,
+ 					  *info))
+ 			return -EINVAL;
