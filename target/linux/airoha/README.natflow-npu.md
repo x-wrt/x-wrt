@@ -139,9 +139,11 @@ natflow 后由接收方释放，不再进入普通 RX 转发。
 `AIROHA_PPE_NATFLOW_WLAN` 能力宏选择接口，无此宏时沿用原生 PPE 学习
 回调。natflow 运行时开关不改变基础驱动的流表策略。
 
-mt76 生命周期及接收处理已整合到当前 `mt76-20261107` 源码包；无线开关透传
-在独立 feeds/x 仓库的 `natflow/patches/100-*`。启用 natflow 无线接入时，
-内核、mt76 和 natflow 三者须配套使用。
+[`mt76-20261217`](https://github.com/ptpt52/mt76/tree/20261217) 包含无线生命周期及接收处理。
+[`natflow-20261227`](https://github.com/ptpt52/natflow/blob/20261227/natflow_path.c)
+已在客户端实现无线开关透传。内核、mt76 和 natflow 须配套使用。
+核对版本时，请查看本地 `feeds/x/natflow/Makefile` 中的 `PKG_VERSION`。
+各平台的转发能力见[四个目标的硬件转发规格](../README.natflow.md)。
 
 此前拆分分别验证有、无 995 两套补丁零 fuzz/零偏移回放，以及 ARM32/
 ARM64 的以太网、PPE、NPU、PON PCS 和路径相关对象编译；mt76 的 NPU
