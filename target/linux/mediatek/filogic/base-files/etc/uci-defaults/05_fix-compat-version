@@ -8,6 +8,22 @@ case "$(board_name)" in
 		uci commit system
 	fi
 	;;
+	tenda,be12-pro)
+		# AN8855 ports 0 and 1 changed labels. Port 2 is still lan3.
+		# Match a port name, including VLAN suffixes such as lan1.10 or lan2:t.
+		fields='^[[:space:]]*(option|list)[[:space:]]+(device|ifname|name|ports)'
+		port="[[:space:]'\"]"
+		suffix="([.:[:space:]'\"]|$)"
+		ref="$fields([[:space:]][^#]*)?${port}lan"
+		grep -Eq "$ref[12]$suffix" /etc/config/network || exit 0
+		grep -Eq "$ref[45]$suffix" /etc/config/network && exit 0
+		sed -i -E "/$fields[[:space:]]/ {
+			:next
+			s/^([^#]*$port)lan1$suffix/\1lan5\2/
+			s/^([^#]*$port)lan2$suffix/\1lan4\2/
+			t next
+		}" /etc/config/network || exit 1
+	;;
 esac
 
 exit 0
