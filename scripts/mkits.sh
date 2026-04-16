@@ -20,7 +20,7 @@ usage() {
 
 	printf "\n\t-A ==> set architecture to 'arch'"
 	printf "\n\t-C ==> set compression type 'comp'"
-	printf "\n\t-c ==> set config name 'config'"
+	printf "\n\t-c ==> set config name 'config' (repeat in DTB order)"
 	printf "\n\t-a ==> set load address to 'addr' (hex)"
 	printf "\n\t-e ==> set entry point to 'entry' (hex)"
 	printf "\n\t-f ==> set device tree compatible string"
@@ -30,7 +30,7 @@ usage() {
 	printf "\n\t-D ==> human friendly Device Tree Blob 'name'"
 	printf "\n\t-m ==> include multiple Device Tree Blobs 'name:dtb'"
 	printf "\n\t-n ==> fdt unit-address 'address'"
-	printf "\n\t-d ==> include Device Tree Blob 'dtb'"
+	printf "\n\t-d ==> include Device Tree Blob 'dtb' (repeatable)"
 	printf "\n\t-r ==> include RootFS blob 'rootfs'"
 	printf "\n\t-H ==> specify hash algo instead of SHA1"
 	printf "\n\t-l ==> legacy mode character (@ etc otherwise -)"
@@ -48,6 +48,8 @@ INITRDNUM=1
 HASH=sha1
 LOADABLES=
 MULTI_DTB=
+DTBS=
+CONFIGS=
 DTOVERLAY=
 DTADDR=
 
@@ -56,10 +58,10 @@ do
 	case $OPTION in
 		A ) ARCH=$OPTARG;;
 		a ) LOAD_ADDR=$OPTARG;;
-		c ) CONFIG=$OPTARG;;
+		c ) CONFIGS="${CONFIGS:+$CONFIGS }$OPTARG";;
 		C ) COMPRESS=$OPTARG;;
 		D ) DEVICE=$OPTARG;;
-		d ) DTB=$OPTARG;;
+		d ) [ -z "$OPTARG" ] || DTBS="${DTBS:+$DTBS }$OPTARG";;
 		e ) ENTRY_ADDR=$OPTARG;;
 		f ) COMPATIBLE=$OPTARG;;
 		i ) INITRD=$OPTARG;;
@@ -81,11 +83,11 @@ done
 # Make sure user entered all required parameters
 if [ -z "${ARCH}" ] || [ -z "${COMPRESS}" ] || [ -z "${LOAD_ADDR}" ] || \
 	[ -z "${ENTRY_ADDR}" ] || [ -z "${VERSION}" ] || [ -z "${KERNEL}" ] || \
-	[ -z "${OUTPUT}" ] || [ -z "${CONFIG}" ]; then
+	[ -z "${OUTPUT}" ] || [ -z "${CONFIGS}" ]; then
 	usage
 fi
 
-if [ -n "${DTB}" ] && [ -n "${MULTI_DTB}" ]; then
+if [ -n "${DTBS}" ] && [ -n "${MULTI_DTB}" ]; then
 	echo "Either -d or -m can be passed, but not both"
 	exit 1
 fi
@@ -104,50 +106,6 @@ fi
 [ "$FDTADDR" ] && {
 	DTADDR="$FDTADDR"
 }
-
-# Conditionally create fdt information
-if [ -n "${MULTI_DTB}" ]; then
-	FDT_NODE=""
-	for mdtb in ${MULTI_DTB}; do
-		mdtb_name=${mdtb%%:*}
-		mdtb_dtb=${mdtb##*:}
-		FDT_NODE=${FDT_NODE}"
-		fdt${REFERENCE_CHAR}${mdtb_name} {
-			description = \"${ARCH_UPPER} OpenWrt ${mdtb_name} device tree blob\";
-			data = /incbin/(\"${mdtb_dtb}\");
-			type = \"flat_dt\";
-			${DTADDR:+load = <${DTADDR}>;}
-			arch = \"${ARCH}\";
-			compression = \"none\";
-			hash${REFERENCE_CHAR}1 {
-				algo = \"crc32\";
-			};
-			hash${REFERENCE_CHAR}2 {
-				algo = \"${HASH}\";
-			};
-		};
-	"
-	done
-elif [ -n "${DTB}" ]; then
-	FDT_NODE="
-		fdt${REFERENCE_CHAR}$FDTNUM {
-			description = \"${ARCH_UPPER} OpenWrt ${DEVICE} device tree blob\";
-			${COMPATIBLE_PROP}
-			data = /incbin/(\"${DTB}\");
-			type = \"flat_dt\";
-			${DTADDR:+load = <${DTADDR}>;}
-			arch = \"${ARCH}\";
-			compression = \"none\";
-			hash${REFERENCE_CHAR}1 {
-				algo = \"crc32\";
-			};
-			hash${REFERENCE_CHAR}2 {
-				algo = \"${HASH}\";
-			};
-		};
-"
-	FDT_PROP="fdt = \"fdt${REFERENCE_CHAR}$FDTNUM\";"
-fi
 
 if [ -n "${INITRD}" ]; then
 	INITRD_NODE="
@@ -226,34 +184,77 @@ OVCONFIGS=""
 	"
 done
 
-if [ -n "${MULTI_DTB}" ]; then
-	CONFIGURATIONS_NODE=""
-	for mdtb in ${MULTI_DTB}; do
-		mdtb_name=${mdtb%%:*}
-		CONFIGURATIONS_NODE=${CONFIGURATIONS_NODE}"
-		config${REFERENCE_CHAR}${mdtb_name} {
-			description = \"OpenWrt ${mdtb_name}\";
-			compatible = \"${mdtb_name}\";
-			kernel = \"kernel${REFERENCE_CHAR}1\";
-			fdt = \"fdt${REFERENCE_CHAR}${mdtb_name}\";
-			${LOADABLES:+loadables = ${LOADABLES};}
-			${INITRD_PROP}
-		};
-"
-	done
-else
+# -m lets U-Boot select by compatible. With -d, pair the DTBs with
+# the supplied -c names in order and boot the first one by default.
+set -f
+# shellcheck disable=SC2086
+set -- $CONFIGS
+FDT_NODE=
+CONFIGURATIONS_NODE=
+if [ -z "$MULTI_DTB" ]; then
 	CONFIGURATIONS_NODE="
-		default = \"${CONFIG}\";
-		${CONFIG} {
+		default = \"$1\";"
+fi
+
+if [ -z "$MULTI_DTB$DTBS" ]; then
+	CONFIGURATIONS_NODE="$CONFIGURATIONS_NODE
+		$1 {
 			description = \"OpenWrt ${DEVICE}\";
 			kernel = \"kernel${REFERENCE_CHAR}1\";
-			${FDT_PROP}
 			${LOADABLES:+loadables = ${LOADABLES};}
 			${COMPATIBLE_PROP}
 			${INITRD_PROP}
-		};
-"
+		};"
 fi
+
+for dtb in ${MULTI_DTB:-$DTBS}; do
+	if [ -n "$MULTI_DTB" ]; then
+		name=${dtb%%:*}
+		dtb=${dtb##*:}
+		unit=$name
+		cfg="config${REFERENCE_CHAR}${name}"
+		device_compat=
+		match_compat="compatible = \"${name}\";"
+	else
+		name=${dtb##*/}
+		name=${name#image-}
+		name="${DEVICE}(${name%.dtb})"
+		unit=$FDTNUM
+		cfg=${1:-config-$FDTNUM}
+		[ "$#" -eq 0 ] || shift
+		FDTNUM=$((FDTNUM + 1))
+		device_compat=$COMPATIBLE_PROP
+		match_compat=
+	fi
+
+	FDT_NODE="$FDT_NODE
+		fdt${REFERENCE_CHAR}${unit} {
+			description = \"${ARCH_UPPER} OpenWrt ${name} device tree blob\";
+			${device_compat}
+			data = /incbin/(\"${dtb}\");
+			type = \"flat_dt\";
+			${DTADDR:+load = <${DTADDR}>;}
+			arch = \"${ARCH}\";
+			compression = \"none\";
+			hash${REFERENCE_CHAR}1 {
+				algo = \"crc32\";
+			};
+			hash${REFERENCE_CHAR}2 {
+				algo = \"${HASH}\";
+			};
+		};"
+
+	CONFIGURATIONS_NODE="$CONFIGURATIONS_NODE
+		${cfg} {
+			description = \"OpenWrt ${name}\";
+			${match_compat}
+			kernel = \"kernel${REFERENCE_CHAR}1\";
+			fdt = \"fdt${REFERENCE_CHAR}${unit}\";
+			${LOADABLES:+loadables = ${LOADABLES};}
+			${device_compat}
+			${INITRD_PROP}
+		};"
+done
 
 # Create a default, fully populated DTS file
 DATA="/dts-v1/;
