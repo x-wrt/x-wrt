@@ -43,10 +43,6 @@ json_get_vars protocol
 json_select ..
 json_select ..
 
-ODHCPDONLY=0
-V4MODE=disabled
-V6MODE=disabled
-
 [ -e /usr/sbin/dnsmasq ] || ODHCPDONLY=1
 
 case "$protocol" in
@@ -61,7 +57,6 @@ uci -q get dhcp.lan || {
 uci batch <<EOF
 set dhcp.lan=dhcp
 set dhcp.lan.interface='lan'
-set dhcp.lan.leasetime='12h'
 set dhcp.lan.domain='lan'
 EOF
 }
@@ -76,8 +71,10 @@ set dhcp.odhcpd.leasedir=/tmp/odhcpd/leases
 set dhcp.lan.dhcpv4=$V4MODE
 set dhcp.lan.dhcpv6=$V6MODE
 set dhcp.lan.ra=$V6MODE
-set dhcp.lan.ra_slaac=1
-add_list dhcp.lan.ra_flags=managed-config
-add_list dhcp.lan.ra_flags=other-config
-commit dhcp
 EOF
+
+if [ "$V6MODE" == "server" ]; then
+	uci add_list dhcp.lan.ra_flags=managed-config
+	uci add_list dhcp.lan.ra_flags=other-config
+fi
+uci commit dhcp
