@@ -126,6 +126,8 @@ setup_interface () {
 		local valid="${entry%%,*}"
 		entry="${entry#*,}"
 		local metric="${entry%%,*}"
+		#XXX ignore `metric` and use the `metric` in network config
+		metric=""
 
 		# The interface metric replaces the RA range 256-640, keeping its order
 		# as +0 to +3; the fakeroute/4096 is added on top, staying last
