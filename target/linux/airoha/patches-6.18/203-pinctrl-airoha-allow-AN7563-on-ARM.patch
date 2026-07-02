@@ -1,0 +1,16 @@
+Subject: [PATCH] pinctrl: airoha: allow AN7563 on 32-bit ARM
+
+The AN7563 and AN7552 targets run the Cortex-A53 in AArch32 mode.
+Allow the shared AN7563 driver to be selected for those kernels too.
+
+---
+--- a/drivers/pinctrl/airoha/Kconfig
++++ b/drivers/pinctrl/airoha/Kconfig
+@@ -26,6 +26,6 @@
+ config PINCTRL_AIROHA_AN7563
+ 	tristate "AN7563 pinctrl"
+-	depends on ARM64 || COMPILE_TEST
++	depends on ARM || ARM64 || COMPILE_TEST
+ 	depends on PINCTRL_AIROHA
+ 	help
+ 	  Say yes here to support pin controller and gpio driver
