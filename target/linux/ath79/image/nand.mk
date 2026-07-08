@@ -3,7 +3,7 @@ define Build/dongwon-header
 	head -c 8 /dev/zero >> $@.tmp
 	tail -c +9 $@ >> $@.tmp
 	( \
-		header_crc="$$(head -c 68 $@.tmp | gzip -c | \
+		header_crc="$$(head -c 68 $@.tmp | libdeflate-gzip -c | \
 			tail -c 8 | od -An -N4 -tx4 --endian little | tr -d ' \n')"; \
 		head -c 4 $@.tmp; \
 		printf "$$(echo $$header_crc | sed 's/../\\x&/g')"; \
@@ -97,7 +97,7 @@ define Device/arris_sbr-ac1750
   BLOCKSIZE := 128k
   IMAGE_SIZE := 32m
   PAGESIZE := 2048
-  KERNEL := kernel-bin | append-dtb | gzip | uImage gzip
+  KERNEL := kernel-bin | append-dtb | libdeflate-gzip | uImage gzip
   KERNEL_INITRAMFS := kernel-bin | append-dtb | uImage none
   IMAGES += kernel1.bin rootfs1.bin
   IMAGE/kernel1.bin := append-kernel | check-size $$$$(KERNEL_SIZE)
