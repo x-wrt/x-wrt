@@ -37,7 +37,7 @@ endef
 
 define Build/dlink-sge-signature
 	( \
-		crc=$$(gzip -c $@ | tail -c 8 | od -An -tx4 --endian little | cut -d " " -f2); \
+		crc=$$(libdeflate-gzip -c $@ | tail -c 8 | od -An -tx4 --endian little | cut -d " " -f2); \
 		cat $@; \
 		$(MKHASH) md5 $@ ; \
 		echo $(1); \
