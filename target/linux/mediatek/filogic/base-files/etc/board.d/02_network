@@ -215,7 +215,8 @@ mediatek_setup_interfaces()
 	glinet,gl-xe3000|\
 	openembed,som7981|\
 	openwrt,one|\
-	oray,pgy-x1pro)
+	oray,pgy-x1pro|\
+	tenda,tr9)
 		ucidef_set_interfaces_lan_wan eth1 eth0
 		;;
 	dlink,aquila-pro-ai-e30-a1|\
