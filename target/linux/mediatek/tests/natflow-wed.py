@@ -63,7 +63,7 @@ for source, signature in (
         ('net/bridge/br_device.c', 'static int br_flow_offload_check('),
         ('net/dsa/user.c', 'static int dsa_flow_offload_check(')):
     implementations = {function(patched_source(target, source), signature)
-                       for target in ('mediatek', 'ramips')}
+                       for target in ('mediatek', 'ramips', 'airoha')}
     if len(implementations) != 1:
         raise AssertionError(f'{signature} differs between targets')
     lower.extend(implementations)
