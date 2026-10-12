@@ -1,0 +1,24 @@
+From: pbs05 <27010143+pbs05@users.noreply.github.com>
+Subject: [PATCH] clk: en7523: validate Ethernet modes on the USB1 SerDes
+
+The SCU PHY owns the USB1 mux. Its Ethernet route reaches the HSGMII
+PCS, which supports SGMII, 1000BASE-X and 2500BASE-X. Reject other
+submodes before changing the mux, as the PCIe SerDes ports also do.
+
+Signed-off-by: pbs05 <27010143+pbs05@users.noreply.github.com>
+---
+--- a/drivers/clk/clk-en7523.c
++++ b/drivers/clk/clk-en7523.c
+@@ -1511,6 +1511,12 @@
+ 		    mode != PHY_MODE_USB_DEVICE_SS)
+ 			return -EINVAL;
+ 
++		if (mode == PHY_MODE_ETHERNET &&
++		    submode != PHY_INTERFACE_MODE_SGMII &&
++		    submode != PHY_INTERFACE_MODE_1000BASEX &&
++		    submode != PHY_INTERFACE_MODE_2500BASEX)
++			return -EOPNOTSUPP;
++
+ 		if (mode == PHY_MODE_ETHERNET)
+ 			sel = REG_SSUSB_HSGMII_SEL_HSGMII;
+ 		else
