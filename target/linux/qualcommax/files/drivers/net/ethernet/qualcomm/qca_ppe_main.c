@@ -17,7 +17,7 @@
 
 #include <dt-bindings/net/qca-uniphy.h>
 
-#include "qca_ppe.h"
+#include "qca_ppe_flow.h"
 
 /* A port carrying nothing but minimum-sized frames at 10G wraps a packet
  * counter in under five minutes, and a total only stays monotonic for as long
@@ -1012,7 +1012,7 @@ static int qca_ppe_setup(struct dsa_switch *ds)
 	if (ret)
 		return ret;
 
-	priv->ft_stopped = false;
+	WRITE_ONCE(priv->ft_stopped, false);
 	port_mask = BIT(num_ports) - 1;
 	frame_size = PPE_DEFAULT_MTU + 2 * VLAN_HLEN;
 
@@ -3456,6 +3456,7 @@ static int qca_ppe_probe(struct platform_device *pdev)
 
 	ret = ppe_scheduler_ready(priv);
 	if (ret) {
+		ppe_natflow_exit(priv);
 		dsa_unregister_switch(ds);
 		goto err_flow;
 	}
@@ -3483,6 +3484,7 @@ static void qca_ppe_remove(struct platform_device *pdev)
 
 	ppe_debugfs_exit(priv);
 	ppe_scheduler_unready(priv);
+	ppe_natflow_exit(priv);
 	ppe_vp_stop(priv);
 	ppe_flow_offload_stop(priv);
 	dsa_unregister_switch(&priv->ds);
