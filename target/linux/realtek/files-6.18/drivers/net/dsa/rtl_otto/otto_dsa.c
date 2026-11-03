@@ -85,6 +85,37 @@ static enum dsa_tag_protocol otto_dsa_get_tag_protocol(struct dsa_switch *ds,
 	return DSA_TAG_PROTO_RTL_OTTO;
 }
 
+static int otto_dsa_setup_learning(struct otto_dsa_priv *priv)
+{
+	struct dsa_switch *ds = priv->ds;
+	struct dsa_port *dp;
+	int err = 0;
+
+	mutex_lock(&priv->reg_mutex);
+	priv->l2->learning_setup(priv);
+
+	/* Standalone ports must send all traffic to the CPU, without learned
+	 * destinations on other user ports being dropped by port isolation.
+	 */
+	dsa_switch_for_each_port(dp, ds) {
+		otto_l2_port_set_salrn(priv, dp->index, false);
+		if (priv->l2->enable_learning)
+			priv->l2->enable_learning(priv, dp->index, false);
+	}
+
+	/* Discard dynamic entries left by the bootloader or a previous driver. */
+	if (priv->l2->fast_age) {
+		dsa_switch_for_each_user_port(dp, ds) {
+			err = priv->l2->fast_age(priv, dp->index, -1);
+			if (err)
+				break;
+		}
+	}
+	mutex_unlock(&priv->reg_mutex);
+
+	return err;
+}
+
 /* Can be called in atomic context */
 static void otto_dsa_port_set_host_flood(struct dsa_switch *ds, int port, bool uc, bool mc)
 {
@@ -139,9 +170,9 @@ static int otto_dsa_83xx_setup(struct dsa_switch *ds)
 
 	ds->configure_vlan_while_not_filtering = true;
 
-	priv->l2->learning_setup(priv);
-
-	otto_l2_port_set_salrn(priv, priv->r->cpu_port, false);
+	err = otto_dsa_setup_learning(priv);
+	if (err)
+		return err;
 	ds->assisted_learning_on_cpu_port = true;
 
 	/* Make sure all frames sent to the switch's MAC are trapped to the CPU-port
@@ -200,9 +231,9 @@ static int otto_dsa_93xx_setup(struct dsa_switch *ds)
 
 	ds->configure_vlan_while_not_filtering = true;
 
-	priv->l2->learning_setup(priv);
-
-	otto_l2_port_set_salrn(priv, priv->r->cpu_port, false);
+	err = otto_dsa_setup_learning(priv);
+	if (err)
+		return err;
 	ds->assisted_learning_on_cpu_port = true;
 
 	err = priv->pie->init(priv);
@@ -595,6 +626,12 @@ static int otto_dsa_port_bridge_flags(struct dsa_switch *ds, int port,
 		struct net_device *bridge_dev = dsa_port_bridge_dev_get(dp);
 
 		priv->ports[port].isolated = !!(cached_flags & BR_ISOLATED);
+
+		/* DSA also clears the flag after bridge leave. A NULL bridge
+		 * would match every standalone port.
+		 */
+		if (!bridge_dev)
+			return 0;
 
 		mutex_lock(&priv->reg_mutex);
 		otto_dsa_update_port_member(priv, port, bridge_dev, true);
