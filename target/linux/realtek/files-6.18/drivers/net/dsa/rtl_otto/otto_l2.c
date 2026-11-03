@@ -88,10 +88,10 @@
 void otto_l2_port_set_salrn(struct otto_dsa_priv *priv, int port, bool enable)
 {
 	int shift = SALRN_PORT_SHIFT(port);
-	int val = enable ? SALRN_MODE_HARDWARE : SALRN_MODE_DISABLED;
+	u32 val = enable ? SALRN_MODE_HARDWARE : SALRN_MODE_DISABLED;
 
 	regmap_write_bits(priv->map, priv->l2->port_new_salrn(port),
-			  SALRN_MODE_MASK << shift, val << shift);
+			  (u32)SALRN_MODE_MASK << shift, val << shift);
 }
 
 int otto_l2_get_ageing_time(struct otto_dsa_priv *priv)
