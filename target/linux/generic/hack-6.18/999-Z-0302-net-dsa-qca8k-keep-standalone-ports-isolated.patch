@@ -1,0 +1,23 @@
+From: Chen Minqiang <ptpt52@gmail.com>
+Subject: [PATCH] net: dsa: qca8k: keep standalone ports isolated on bridge leave
+
+DSA can clear BR_ISOLATED after detaching the port. Update the cached
+flag but skip the membership update when there is no bridge. Otherwise
+the NULL bridge matches the other standalone ports and reconnects them
+after qca8k_port_bridge_leave() restored CPU-only forwarding.
+
+Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
+---
+--- a/drivers/net/dsa/qca/qca8k-common.c
++++ b/drivers/net/dsa/qca/qca8k-common.c
+@@ -716,6 +716,10 @@ int qca8k_port_bridge_flags(struct dsa_sw
+ 		else
+ 			priv->port_isolated_map &= ~BIT(port);
+ 
++		/* A NULL bridge would match every standalone port. */
++		if (!bridge_dev)
++			return 0;
++
+ 		ret = qca8k_update_port_member(priv, port, bridge_dev, true);
+ 		if (ret)
+ 			return ret;
