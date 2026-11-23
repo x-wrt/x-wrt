@@ -35,7 +35,7 @@ Subject: [PATCH] arm64: dts: add the ZX279133 SR1010 board
 +dtb-y += zx279133-sr1010.dtb
 --- /dev/null
 +++ b/arch/arm64/boot/dts/zte/zx279133-sr1010.dts
-@@ -0,0 +1,303 @@
+@@ -0,0 +1,308 @@
 +// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
 +/dts-v1/;
 +
@@ -180,6 +180,11 @@ Subject: [PATCH] arm64: dts: add the ZX279133 SR1010 board
 +
 +&pvt {
 +	status = "okay";
++};
++
++/* GPIO0 line 13 drives the LAN2 LED on p0-12. */
++&pwm_pins {
++	pins = "p0-8", "p0-9", "p0-13";
 +};
 +
 +&pon_serdes {
