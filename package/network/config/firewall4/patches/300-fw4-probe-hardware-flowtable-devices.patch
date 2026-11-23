@@ -1,0 +1,106 @@
+Subject: fw4: resolve macvlans and retry hardware offload on capable devices
+
+diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
+index ccb6d57..16b257b 100644
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -490,12 +490,14 @@ function resolve_lower_devices(devstatus, devname, use_prefix, seen) {
+ 	let devs = [];
+ 
+ 	if (dir) {
+-		let devtype = devstatus[devname]?.devtype ??
+-			match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1];
++		let status = devstatus[devname];
++		let devtype = status?.type == 'macvlan' ? 'macvlan' : (status?.devtype ??
++			match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1]);
+ 
+ 		switch (devtype) {
+ 		case 'vlan':
+ 		case 'bridge':
++		case 'macvlan':
+ 			let lower = [];
+ 			let e;
+ 
+@@ -508,7 +510,7 @@ function resolve_lower_devices(devstatus, devname, use_prefix, seen) {
+ 
+ 			// a configured port that is absent: its hook binds when
+ 			// the device registers
+-			for (let port in use_prefix ? to_array(devstatus[devname]?.["bridge-members"]) : []) {
++			for (let port in use_prefix ? to_array(status?.["bridge-members"]) : []) {
+ 				if (port in lower)
+ 					continue;
+ 
+@@ -661,7 +663,7 @@ return {
+ 		if (!this.default_option("flow_offloading"))
+ 			return [];
+ 
+-		let devstatus = null;
++		let devstatus = {};
+ 		let wireless = null;
+ 		let devices = [];
+ 		let use_prefix = (this.kernel >= 0x06110000);
+@@ -737,6 +739,12 @@ return {
+ 		// takes the flows the hardware does not
+ 		if (this.default_option("flow_offloading_hw") &&
+ 		    length(devices) && !nft_try_hw_offload(devices)) {
++			let capable = filter(devices, device => nft_try_hw_offload([device]));
++
++			if (length(capable) && length(capable) < length(devices) &&
++			    nft_try_hw_offload(capable))
++				return capable;
++
+ 			this.warn('Hardware flow offloading unavailable, falling back to software offloading');
+ 			this.state.defaults.flow_offloading_hw = false;
+ 		}
+diff --git a/tests/01_configuration/17_macvlan_offload b/tests/01_configuration/17_macvlan_offload
+new file mode 100644
+index 0000000..a068815
+--- /dev/null
++++ b/tests/01_configuration/17_macvlan_offload
+@@ -0,0 +1,46 @@
++Resolve a macvlan bridge port through its lower device and retry the hardware
++flowtable without the unsupported port.
++
++-- Testcase --
++{%
++	fw4.load(false);
++	print(fw4.resolve_offload_devices(), "\n");
++	global.system = cmd => index(cmd, '"eth1"') < 0 ? 0 : 1;
++	print(fw4.resolve_offload_devices(), "\n");
++	print(fw4.default_option("flow_offloading_hw"), "\n");
++%}
++-- End --
++
++-- File uci/firewall.json --
++{
++	"defaults": [ { "flow_offloading": 1, "flow_offloading_hw": 1 } ],
++	"zone": [ { "name": "lan", "network": "lan", "auto_helper": 0 } ]
++}
++-- End --
++
++-- File uci/helpers.json --
++{}
++-- End --
++
++-- File ubus/network.device~status.json --
++{
++	"br-lan": { "devtype": "bridge" },
++	"mac0": { "type": "macvlan" },
++	"eth0": { "devtype": "dsa" },
++	"eth1": { "devtype": "dsa" }
++}
++-- End --
++
++-- File fs/opendir~_sys_class_net_br-lan.json --
++[ "lower_mac0", "lower_eth1" ]
++-- End --
++
++-- File fs/opendir~_sys_class_net_mac0.json --
++[ "lower_eth0" ]
++-- End --
++
++-- Expect stdout --
++[ "eth0", "eth1" ]
++[ "eth0" ]
++true
++-- End --
