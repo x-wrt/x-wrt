@@ -1,0 +1,486 @@
+From: Chen Minqiang <ptpt52@gmail.com>
+Subject: [PATCH] net: dsa: allow switching bridge offload at runtime
+
+Keep X-Wrt's software bridging default. Let the dsa_core.bridge_offload
+parameter enable normal DSA offload on existing and future bridges.
+Replay switchdev state under RTNL without unlinking bridge ports. Undo
+successful joins if a later port fails to join. Transfer existing VLAN
+filters between the software bridge and switchdev to preserve PVIDs.
+Leave standalone VLAN RX filtering available even in software mode.
+Drain asynchronous FDB work and defer freeing the bridge while
+taggers can still be using the old forwarding state.
+
+Only active offloads can share a bridge hardware domain. A live bridge
+port can already be on the port list when offloaded and remain there
+after unoffload. Avoid matching it against itself and release its domain
+on the last unoffload.
+
+Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
+---
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -140,6 +140,7 @@ static inline bool br_multicast_router(c
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING)
++int br_vlan_port_set_offload(struct net_device *dev, bool offload);
+ bool br_vlan_enabled(const struct net_device *dev);
+ int br_vlan_get_pvid(const struct net_device *dev, u16 *p_pvid);
+ int br_vlan_get_pvid_rcu(const struct net_device *dev, u16 *p_pvid);
+@@ -152,6 +153,11 @@ bool br_mst_enabled(const struct net_dev
+ int br_mst_get_info(const struct net_device *dev, u16 msti, unsigned long *vids);
+ int br_mst_get_state(const struct net_device *dev, u16 msti, u8 *state);
+ #else
++static inline int br_vlan_port_set_offload(struct net_device *dev, bool offload)
++{
++	return 0;
++}
++
+ static inline bool br_vlan_enabled(const struct net_device *dev)
+ {
+ 	return false;
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -773,12 +773,16 @@ struct net_device *dsa_port_to_bridge_po
+ static inline struct net_device *
+ dsa_port_bridge_dev_get(const struct dsa_port *dp)
+ {
+-	return dp->bridge ? dp->bridge->dev : NULL;
++	struct dsa_bridge *bridge = READ_ONCE(dp->bridge);
++
++	return bridge ? bridge->dev : NULL;
+ }
+ 
+ static inline unsigned int dsa_port_bridge_num_get(struct dsa_port *dp)
+ {
+-	return dp->bridge ? dp->bridge->num : 0;
++	struct dsa_bridge *bridge = READ_ONCE(dp->bridge);
++
++	return bridge ? bridge->num : 0;
+ }
+ 
+ static inline bool dsa_port_bridge_same(const struct dsa_port *a,
+--- a/net/bridge/br_switchdev.c
++++ b/net/bridge/br_switchdev.c
+@@ -221,9 +221,10 @@ static int nbp_switchdev_hwdom_set(struc
+ 	struct net_bridge_port *p;
+ 	int hwdom;
+ 
+-	/* joining is yet to be added to the port list. */
++	/* Live ports can be in the list even without a hardware domain. */
+ 	list_for_each_entry(p, &br->port_list, list) {
+-		if (netdev_phys_item_id_same(&joining->ppid, &p->ppid)) {
++		if (p->offload_count &&
++		    netdev_phys_item_id_same(&joining->ppid, &p->ppid)) {
+ 			joining->hwdom = p->hwdom;
+ 			return 0;
+ 		}
+@@ -243,9 +244,8 @@ static void nbp_switchdev_hwdom_put(stru
+ 	struct net_bridge *br = leaving->br;
+ 	struct net_bridge_port *p;
+ 
+-	/* leaving is no longer in the port list. */
+ 	list_for_each_entry(p, &br->port_list, list) {
+-		if (p->hwdom == leaving->hwdom)
++		if (p->offload_count && p->hwdom == leaving->hwdom)
+ 			return;
+ 	}
+ 
+@@ -280,12 +280,12 @@ static int nbp_switchdev_add(struct net_
+ 	}
+ 
+ 	p->ppid = ppid;
+-	p->offload_count = 1;
+ 
+ 	err = nbp_switchdev_hwdom_set(p);
+ 	if (err)
+ 		return err;
+ 
++	p->offload_count = 1;
+ 	if (tx_fwd_offload) {
+ 		set_bit(BR_TX_FWD_OFFLOAD_BIT, &p->flags);
+ 		static_branch_inc(&br_switchdev_tx_fwd_offload);
+@@ -304,8 +304,10 @@ static void nbp_switchdev_del(struct net
+ 	if (p->offload_count)
+ 		return;
+ 
+-	if (p->hwdom)
++	if (p->hwdom) {
+ 		nbp_switchdev_hwdom_put(p);
++		p->hwdom = 0;
++	}
+ 
+ 	if (test_bit(BR_TX_FWD_OFFLOAD_BIT, &p->flags)) {
+ 		clear_bit(BR_TX_FWD_OFFLOAD_BIT, &p->flags);
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -920,6 +920,51 @@ int br_vlan_filter_toggle(struct net_bri
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_NET_SWITCHDEV
++/* A port already in a software bridge has a vlan_vid_add() reference for
++ * each VLAN. Drop those before replay, otherwise enabling the device's
++ * RX filter will install the same VIDs again as tagged non-PVIDs.
++ */
++int br_vlan_port_set_offload(struct net_device *dev, bool offload)
++{
++	const u16 mask = BR_VLFLAG_ADDED_BY_SWITCHDEV | BR_VLFLAG_TAGGING_BY_SWITCHDEV;
++	struct net_bridge_vlan_group *vg;
++	struct net_bridge_port *p;
++	struct net_bridge_vlan *v;
++	int ret = 0;
++
++	ASSERT_RTNL();
++	p = br_port_get_check_rtnl(dev);
++	/* Shared ports (e.g. bonds) only need the first join and last leave. */
++	if (!p || p->offload_count)
++		return 0;
++
++	vg = nbp_vlan_group(p);
++	if (!vg)
++		return 0;
++
++	list_for_each_entry(v, &vg->vlan_list, vlist) {
++		if (offload) {
++			if (!(v->priv_flags & BR_VLFLAG_ADDED_BY_SWITCHDEV))
++				vlan_vid_del(dev, p->br->vlan_proto, v->vid);
++			v->priv_flags |= mask;
++		} else if (v->priv_flags & BR_VLFLAG_ADDED_BY_SWITCHDEV) {
++			int err = vlan_vid_add(dev, p->br->vlan_proto, v->vid);
++
++			if (err) {
++				netdev_err(dev, "failed to restore VID %u: %pe\n",
++					   v->vid, ERR_PTR(err));
++				ret = err;
++			}
++			v->priv_flags &= ~mask;
++		}
++	}
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(br_vlan_port_set_offload);
++#endif
++
+ bool br_vlan_enabled(const struct net_device *dev)
+ {
+ 	struct net_bridge *br = netdev_priv(dev);
+--- a/net/dsa/dsa.c
++++ b/net/dsa/dsa.c
+@@ -40,6 +40,134 @@ static struct workqueue_struct *dsa_owq;
+ /* Track the bridges with forwarding offload enabled */
+ static unsigned long dsa_fwd_offloading_bridges;
+ 
++bool dsa_bridge_offload;
++bool dsa_bridge_offload_changing;
++
++static int dsa_port_update_bridge_offload(struct dsa_port *dp, bool enable)
++{
++	struct netlink_ext_ack extack = {};
++	struct net_device *port, *br;
++	int err;
++
++	if (!enable) {
++		port = dsa_port_to_bridge_port(dp);
++		if (!port)
++			return 0;
++
++		br = dsa_port_bridge_dev_get(dp);
++		dsa_port_pre_bridge_leave(dp, br);
++		dsa_port_bridge_leave(dp, br);
++		return br_vlan_port_set_offload(port, false);
++	}
++
++	/* The Linux bridge port may be a LAG or HSR master. */
++	port = dsa_port_lag_dev_get(dp) ?: dp->hsr_dev ?: dp->user;
++	br = netdev_master_upper_dev_get(port);
++	if (!br || !netif_is_bridge_master(br) || !dp->ds->ops->port_bridge_join)
++		return 0;
++
++	/* A normal join may change peer MTUs. Never reconfigure live
++	 * ports to satisfy an ingress-only switch's MTU constraint.
++	 */
++	if (dp->ds->mtu_enforcement_ingress) {
++		struct dsa_port *other;
++
++		dsa_tree_for_each_user_port(other, dp->ds->dst) {
++			if (other->ds->mtu_enforcement_ingress &&
++			    dsa_port_offloads_bridge_dev(other, br) &&
++			    other->user->mtu != dp->user->mtu) {
++				netdev_err(dp->user, "MTU differs from %s on %s\n",
++					   other->user->name, br->name);
++				return -EINVAL;
++			}
++		}
++	}
++
++	err = br_vlan_port_set_offload(port, true);
++	if (err)
++		return err;
++
++	err = dsa_port_bridge_join(dp, br, &extack);
++	if (!err)
++		return 0;
++
++	/* As for NETDEV_CHANGEUPPER, unsupported ports stay in software. */
++	if (err == -EOPNOTSUPP)
++		return br_vlan_port_set_offload(port, false);
++
++	br_vlan_port_set_offload(port, false);
++
++	netdev_err(dp->user, "cannot offload %s: %pe (%s)\n", br->name,
++		   ERR_PTR(err), extack._msg ?: "bridge join failed");
++	return err;
++}
++
++static int dsa_update_bridge_offload(bool enable)
++{
++	struct dsa_switch_tree *dst;
++	struct dsa_port *dp;
++	int err, ret = 0;
++
++	list_for_each_entry(dst, &dsa_tree_list, list) {
++		dsa_tree_for_each_user_port(dp, dst) {
++			if (!dp->setup || !dp->user)
++				continue;
++
++			err = dsa_port_update_bridge_offload(dp, enable);
++			if (err) {
++				if (enable)
++					return err;
++				/* Finish all leaves even if a filter restore failed. */
++				ret = err;
++			}
++		}
++	}
++
++	return ret;
++}
++
++static int dsa_bridge_offload_set(const char *val, const struct kernel_param *kp)
++{
++	bool enable;
++	int err;
++
++	err = kstrtobool(val, &enable);
++	if (err || enable == dsa_bridge_offload)
++		return err;
++
++	mutex_lock(&dsa2_mutex);
++	if (list_empty(&dsa_tree_list)) {
++		/* Also used when parsing the kernel command line. */
++		dsa_bridge_offload = enable;
++		goto out;
++	}
++
++	rtnl_lock();
++	WRITE_ONCE(dsa_bridge_offload_changing, true);
++	synchronize_net();
++	dsa_flush_workqueue();
++
++	/* Keep VLAN notifications enabled until all leaves have finished. */
++	dsa_bridge_offload = true;
++	err = dsa_update_bridge_offload(enable);
++	if (err && enable)
++		dsa_update_bridge_offload(false);
++	dsa_flush_workqueue();
++	dsa_bridge_offload = enable && !err;
++	WRITE_ONCE(dsa_bridge_offload_changing, false);
++	rtnl_unlock();
++out:
++	mutex_unlock(&dsa2_mutex);
++	return err;
++}
++
++static const struct kernel_param_ops dsa_bridge_offload_ops = {
++	.set = dsa_bridge_offload_set,
++	.get = param_get_bool,
++};
++module_param_cb(bridge_offload, &dsa_bridge_offload_ops, &dsa_bridge_offload, 0644);
++MODULE_PARM_DESC(bridge_offload, "Allow DSA bridge offload on all switches (default: off)");
++
+ bool dsa_schedule_work(struct work_struct *work)
+ {
+ 	return queue_work(dsa_owq, work);
+--- a/net/dsa/dsa.h
++++ b/net/dsa/dsa.h
+@@ -14,6 +14,8 @@ struct net_device;
+ struct work_struct;
+ 
+ extern struct list_head dsa_tree_list;
++extern bool dsa_bridge_offload;
++extern bool dsa_bridge_offload_changing;
+ 
+ bool dsa_db_equal(const struct dsa_db *a, const struct dsa_db *b);
+ bool dsa_schedule_work(struct work_struct *work);
+--- a/net/dsa/port.c
++++ b/net/dsa/port.c
+@@ -318,11 +318,16 @@ static void dsa_port_reset_vlan_filterin
+ 	}
+ }
+ 
++/* These default to off but may already be set on a live bridge port. */
++#define DSA_BRPORT_OPTIONAL_FLAGS (BR_ISOLATED | BR_HAIRPIN_MODE | \
++				   BR_MULTICAST_TO_UNICAST | BR_PORT_MAB)
++
+ static int dsa_port_inherit_brport_flags(struct dsa_port *dp,
+ 					 struct netlink_ext_ack *extack)
+ {
+ 	const unsigned long mask = BR_LEARNING | BR_FLOOD | BR_MCAST_FLOOD |
+-				   BR_BCAST_FLOOD | BR_PORT_LOCKED;
++				   BR_BCAST_FLOOD | BR_PORT_LOCKED |
++				   DSA_BRPORT_OPTIONAL_FLAGS;
+ 	struct net_device *brport_dev = dsa_port_to_bridge_port(dp);
+ 	int flag, err;
+ 
+@@ -334,6 +339,14 @@ static int dsa_port_inherit_brport_flags
+ 		if (br_port_flag_is_set(brport_dev, BIT(flag)))
+ 			flags.val = BIT(flag);
+ 
++		if ((flags.mask & DSA_BRPORT_OPTIONAL_FLAGS) && !flags.val)
++			continue;
++		if (flags.val & (DSA_BRPORT_OPTIONAL_FLAGS | BR_PORT_LOCKED)) {
++			err = dsa_port_pre_bridge_flags(dp, flags, extack);
++			if (err)
++				return err;
++		}
++
+ 		err = dsa_port_bridge_flags(dp, flags, extack);
+ 		if (err && err != -EOPNOTSUPP)
+ 			return err;
+@@ -346,7 +359,8 @@ static void dsa_port_clear_brport_flags(
+ {
+ 	const unsigned long val = BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD;
+ 	const unsigned long mask = BR_LEARNING | BR_FLOOD | BR_MCAST_FLOOD |
+-				   BR_BCAST_FLOOD | BR_PORT_LOCKED;
++				   BR_BCAST_FLOOD | BR_PORT_LOCKED |
++				   DSA_BRPORT_OPTIONAL_FLAGS;
+ 	int flag, err;
+ 
+ 	for_each_set_bit(flag, &mask, 32) {
+@@ -355,6 +369,10 @@ static void dsa_port_clear_brport_flags(
+ 		flags.mask = BIT(flag);
+ 		flags.val = val & BIT(flag);
+ 
++		if ((flags.mask & DSA_BRPORT_OPTIONAL_FLAGS) &&
++		    dsa_port_pre_bridge_flags(dp, flags, NULL))
++			continue;
++
+ 		err = dsa_port_bridge_flags(dp, flags, NULL);
+ 		if (err && err != -EOPNOTSUPP)
+ 			dev_err(dp->ds->dev,
+@@ -405,10 +423,9 @@ static void dsa_port_switchdev_unsync_at
+ 	 */
+ 	dsa_port_clear_brport_flags(dp);
+ 
+-	/* Port left the bridge, put in BR_STATE_DISABLED by the bridge layer,
+-	 * so allow it to be in BR_STATE_FORWARDING to be kept functional
+-	 */
+-	dsa_port_set_state_now(dp, BR_STATE_FORWARDING, true);
++	/* Restore standalone forwarding only on administratively up ports. */
++	dsa_port_set_state_now(dp, netif_running(dp->user) ?
++			       BR_STATE_FORWARDING : BR_STATE_DISABLED, true);
+ 
+ 	dsa_port_reset_vlan_filtering(dp, bridge);
+ 
+@@ -427,7 +444,7 @@ static int dsa_port_bridge_create(struct
+ 	bridge = dsa_tree_bridge_find(ds->dst, br);
+ 	if (bridge) {
+ 		refcount_inc(&bridge->refcount);
+-		dp->bridge = bridge;
++		WRITE_ONCE(dp->bridge, bridge);
+ 		return 0;
+ 	}
+ 
+@@ -447,7 +464,7 @@ static int dsa_port_bridge_create(struct
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	dp->bridge = bridge;
++	WRITE_ONCE(dp->bridge, bridge);
+ 
+ 	return 0;
+ }
+@@ -457,7 +474,7 @@ static void dsa_port_bridge_destroy(stru
+ {
+ 	struct dsa_bridge *bridge = dp->bridge;
+ 
+-	dp->bridge = NULL;
++	WRITE_ONCE(dp->bridge, NULL);
+ 
+ 	if (!refcount_dec_and_test(&bridge->refcount))
+ 		return;
+@@ -465,7 +482,7 @@ static void dsa_port_bridge_destroy(stru
+ 	if (bridge->num)
+ 		dsa_bridge_num_put(br, bridge->num);
+ 
+-	kfree(bridge);
++	kfree_rcu_mightsleep(bridge);
+ }
+ 
+ static bool dsa_port_supports_mst(struct dsa_port *dp)
+@@ -489,6 +506,10 @@ int dsa_port_bridge_join(struct dsa_port
+ 	struct net_device *brport_dev;
+ 	int err;
+ 
++	/* A software port stays standalone, including for RX tagging and STP. */
++	if (!dsa_bridge_offload)
++		return -EOPNOTSUPP;
++
+ 	if (br_mst_enabled(br) && !dsa_port_supports_mst(dp))
+ 		return -EOPNOTSUPP;
+ 
+@@ -528,7 +549,8 @@ out_rollback_unoffload:
+ 					&dsa_user_switchdev_blocking_notifier);
+ 	dsa_flush_workqueue();
+ out_rollback_unbridge:
+-	dsa_broadcast(DSA_NOTIFIER_BRIDGE_LEAVE, &info);
++	dsa_port_bridge_leave(dp, br);
++	return err;
+ out_rollback:
+ 	dsa_port_bridge_destroy(dp, br);
+ 	return err;
+@@ -796,7 +818,7 @@ int dsa_port_vlan_filtering(struct dsa_p
+ 	bool apply;
+ 	int err;
+ 
+-	if (!ds->ops->port_vlan_filtering)
++	if (!dsa_bridge_offload || !ds->ops->port_vlan_filtering)
+ 		return -EOPNOTSUPP;
+ 
+ 	/* We are called from dsa_user_switchdev_blocking_event(),
+--- a/net/dsa/user.c
++++ b/net/dsa/user.c
+@@ -3639,7 +3639,7 @@ dsa_fdb_offload_notify(struct dsa_switch
+ 
+ 	info.addr = switchdev_work->addr;
+ 	info.vid = switchdev_work->vid;
+-	info.offloaded = true;
++	info.offloaded = switchdev_work->event == SWITCHDEV_FDB_ADD_TO_DEVICE;
+ 	call_switchdev_notifiers(SWITCHDEV_FDB_OFFLOADED,
+ 				 switchdev_work->orig_dev, &info.info, NULL);
+ }
+@@ -3686,6 +3686,8 @@ static void dsa_user_switchdev_event_wor
+ 			dev_err(ds->dev,
+ 				"port %d failed to delete %pM vid %d from fdb: %d\n",
+ 				dp->index, addr, vid, err);
++		} else if (READ_ONCE(dsa_bridge_offload_changing)) {
++			dsa_fdb_offload_notify(switchdev_work);
+ 		}
+ 
+ 		break;
+@@ -3794,6 +3796,13 @@ static int dsa_user_switchdev_event(stru
+ 		return notifier_from_errno(err);
+ 	case SWITCHDEV_FDB_ADD_TO_DEVICE:
+ 	case SWITCHDEV_FDB_DEL_TO_DEVICE:
++		/* During a live transition only accept the explicit bridge
++		 * replay, never queue asynchronous work for a leaving port.
++		 */
++		if (READ_ONCE(dsa_bridge_offload_changing) &&
++		    !((struct switchdev_notifier_info *)ptr)->ctx)
++			return NOTIFY_DONE;
++
+ 		err = switchdev_handle_fdb_event_to_device(dev, event, ptr,
+ 							   dsa_user_dev_check,
+ 							   dsa_foreign_dev_check,
