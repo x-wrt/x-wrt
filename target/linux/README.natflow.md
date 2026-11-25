@@ -7,7 +7,7 @@
 | mediatek，MT7622、MT7623、Filogic MT7981/86/87/88 | IPv4 TCP/UDP NAPT、IPv6 TCP/UDP 五元组路由。可编码的单层 802.1Q、PPPoE 和 DSA 端口 | WED 直转要求无线驱动提供对应方向的 WDMA/WCID。原生以太网 RX 可把已翻译报文经 CPU 交给外部设备。MT7629 的 SoC 表未声明 PPE | 按入口 GMAC 或无线 RX 选择 PPE。NETSYS v1 使用共享计数组，v2/v3 使用每槽 MIB |
 | ramips，MT7621 | 与 MediaTek 共用 PPE 源码，8192 槽、两路散列 | 使用 NETSYS v1 和本目标的以太网、交换机配置。其他 ramips 子目标走 Ralink 以太网驱动 | 客户端和驱动都跳过跨越 1 KiB 边界的硬件保留槽。计数组耗尽时仍可建流和保活 |
 | airoha，AN7563、AN7581、AN7583 | IPv4 TCP/UDP NAPT、IPv6 TCP/UDP 路由。CPU 写入 PPE SRAM。AN7563 为 512 槽，AN7581/83 为 8192 个逻辑槽，均为四路散列 | AN7581/83 的 NPU 无线直转限受支持的 MT7992/MT7996 单链路 AP 客户端。STA、双无线端点等走软件或 extdev。PON 须有可用出口映射。EN7523 未注册 natflow 建流回调 | natflow 和原生 TC 共用带所有权的硬件槽。无线 RX 等待真实学习索引再绑定。无线输出方向只保活，不能用于精确计费 |
-| zte，ZX279133 | NPPT 有线 IPv4 TCP/UDP，常规路径为 LAN ↔ WAN。单层 802.1Q 受模块开关和端口能力控制。WAN PPPoE 与业务 VLAN 同时出现时走软件 | 仅支持一个 LAN 端与一个 WAN 端。IPv6 和无线走软件 | `submit` 成功表示已排队，双向安装成功后才通知 `READY`。按方向扣除线侧封装开销后上报 IP 字节数 |
+| zte，ZX279133 | NPPT 有线 IPv4 TCP/UDP，常规路径为 LAN ↔ WAN。单层 802.1Q 受模块开关和端口能力控制。WAN PPPoE 与业务 VLAN 同时出现时走软件 | 未打标签的不同 LAN 端口之间可显式启用实验模式。WAN ↔ WAN、IPv6 和无线走软件 | `submit` 成功表示已排队，双向安装成功后才通知 `READY`。按方向扣除线侧封装开销后上报 IP 字节数 |
 
 ## 维护时需要一起检查的接口
 
