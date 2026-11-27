@@ -1,10 +1,14 @@
+Linux 6.18.66 backported 48c0045366be, which added a netns argument to
+wireless_nlevent_flush(). Linux 7.3.1 still uses the no-argument form.
+The Linux 7.3.10 kernel used by the ZTE target takes a netns argument.
+
 --- a/net/wireless/core.c
 +++ b/net/wireless/core.c
 @@ -1869,7 +1869,11 @@ static int cfg80211_netdev_notifier_call
  		return NOTIFY_DONE;
  	}
  
-+#if LINUX_VERSION_IS_GEQ(6,18,66)
++#if LINUX_VERSION_IN_RANGE(6,18,66,6,19,0) || LINUX_VERSION_IS_GEQ(7,3,10)
 +	wireless_nlevent_flush(dev_net(dev));
 +#else
  	wireless_nlevent_flush();
