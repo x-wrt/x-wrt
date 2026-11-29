@@ -28,6 +28,16 @@ PKG_JOBS?=$(if $(PKG_BUILD_PARALLEL),$(MAKE_J),-j1)
 endif
 
 PKG_BUILD_FLAGS?=
+
+# kmod's PIE link rejects R_MIPS16_26 relocations emitted during LTO.
+ifeq ($(PKG_NAME),kmod)
+  PKG_BUILD_FLAGS += no-mips16
+  ifneq ($(filter mips mipsel,$(ARCH)),)
+    # GCC needs an explicit PIC flag when generating MIPS code at link time.
+    TARGET_LDFLAGS += -fPIC
+  endif
+endif
+
 __unknown_flags=$(filter-out no-iremap no-mips16 gc-sections no-gc-sections lto no-lto no-mold,$(PKG_BUILD_FLAGS))
 ifneq ($(__unknown_flags),)
   $(error unknown PKG_BUILD_FLAGS: $(__unknown_flags))
