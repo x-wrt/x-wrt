@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mt76
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_LICENSE:=BSD-3-Clause-Clear
 PKG_LICENSE_FILES:=
@@ -30,6 +30,13 @@ PKG_CONFIG_DEPENDS += \
 STAMP_CONFIGURED_DEPENDS := $(STAGING_DIR)/usr/include/mac80211-backport/backport/autoconf.h
 
 include $(INCLUDE_DIR)/kernel.mk
+
+# WED v3.1 requires the MediaTek 6.18 kernel API.
+PKG_PREPARED_DEPENDS += CONFIG_TARGET_mediatek KERNEL_PATCHVER
+ifeq ($(CONFIG_TARGET_mediatek):$(KERNEL_PATCHVER),y:6.18)
+  PATCH_DIR := $(CURDIR)/patches-mediatek-6.18
+endif
+
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
 

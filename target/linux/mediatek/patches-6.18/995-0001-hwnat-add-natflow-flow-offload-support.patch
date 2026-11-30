@@ -2656,7 +2656,7 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 +	}
  }
  
- void mtk_wed_add_hw(struct device_node *np, struct mtk_eth *eth,
+ static int
 --- a/drivers/net/ethernet/mediatek/mtk_wed.h
 +++ b/drivers/net/ethernet/mediatek/mtk_wed.h
 @@ -184,6 +184,7 @@ void mtk_wed_add_hw(struct device_node *
@@ -2856,7 +2856,7 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 +#define mtk_wed_device_ppe_check(_dev, _skb, _reason, _hash, _wcid) false
  #define mtk_wed_device_update_msg(_dev, _id, _msg, _len) -ENODEV
  #define mtk_wed_device_stop(_dev) do {} while (0)
- #define mtk_wed_device_dma_reset(_dev) do {} while (0)
+ #define mtk_wed_device_dma_reset(_dev) 0
 --- a/include/net/netfilter/nf_flow_table.h
 +++ b/include/net/netfilter/nf_flow_table.h
 @@ -192,6 +192,63 @@ struct flow_offload {
