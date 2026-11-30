@@ -1735,7 +1735,7 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
  	return 0;
 --- /dev/null
 +++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload1.c
-@@ -0,0 +1,782 @@
+@@ -0,0 +1,778 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + *  Copyright (C) 2020 Felix Fietkau <nbd@nbd.name>
@@ -1952,9 +1952,6 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 +	int pse_port = PSE_GDM1_PORT;
 +	u16 dsa_port, dsa_vid;
 +	int err;
-+#ifdef CONFIG_NET_MEDIATEK_SOC_WED
-+	bool wed_src = false;
-+#endif
 +
 +	err = mtk_offload_get_dsa_info(dest, &dsa_port, &dsa_vid, &dsa_proto);
 +	if (err)
@@ -1991,7 +1988,6 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 +		struct mtk_wdma_info info = {};
 +
 +		if (mtk_flow_get_wdma_info(src->dev, src->eth_dest, &info, true) == 0) {
-+			wed_src = true;
 +			wed->rx_index = info.wdma_idx;
 +			wed->rx_wcid = info.wcid;
 +			if (mtk_is_netsys_v2_or_greater(eth) &&
@@ -2044,12 +2040,14 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 +				return err;
 +		}
 +	}
-+	/* WED RX has no natflow FORCE_CPU handoff. Keep mixed external paths
-+	 * in software instead of delivering already translated packets as RX.
-+	 */
-+	if (wed_src && pse_port == PSE_ADMA_PORT)
-+		return -EOPNOTSUPP;
 +#endif
++
++	/* The FORCE_CPU handoff expects an Ethernet ingress. Reject
++	 * external-to-CPU flows even when the WED path lookup failed.
++	 */
++	if (pse_port == PSE_ADMA_PORT &&
++	    !src->dev->netdev_ops->ndo_flow_offload)
++		return -EOPNOTSUPP;
 +
 +	if (dsa_port != 0xffff) {
 +		if (pse_port == PSE_GDM1_PORT || pse_port == PSE_GDM2_PORT || pse_port == PSE_GDM3_PORT) {
@@ -2097,9 +2095,6 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 +	int pse_port = PSE_GDM1_PORT;
 +	u16 dsa_port, dsa_vid;
 +	int err;
-+#ifdef CONFIG_NET_MEDIATEK_SOC_WED
-+	bool wed_src = false;
-+#endif
 +
 +	err = mtk_offload_get_dsa_info(dest, &dsa_port, &dsa_vid, &dsa_proto);
 +	if (err)
@@ -2133,7 +2128,6 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 +		struct mtk_wdma_info info = {};
 +
 +		if (mtk_flow_get_wdma_info(src->dev, src->eth_dest, &info, true) == 0) {
-+			wed_src = true;
 +			wed->rx_index = info.wdma_idx;
 +			wed->rx_wcid = info.wcid;
 +			if (mtk_is_netsys_v2_or_greater(eth) &&
@@ -2186,12 +2180,14 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 +				return err;
 +		}
 +	}
-+	/* WED RX has no natflow FORCE_CPU handoff. Keep mixed external paths
-+	 * in software instead of delivering already translated packets as RX.
-+	 */
-+	if (wed_src && pse_port == PSE_ADMA_PORT)
-+		return -EOPNOTSUPP;
 +#endif
++
++	/* The FORCE_CPU handoff expects an Ethernet ingress. Reject
++	 * external-to-CPU flows even when the WED path lookup failed.
++	 */
++	if (pse_port == PSE_ADMA_PORT &&
++	    !src->dev->netdev_ops->ndo_flow_offload)
++		return -EOPNOTSUPP;
 +
 +	if (dsa_port != 0xffff) {
 +		if (pse_port == PSE_GDM1_PORT || pse_port == PSE_GDM2_PORT || pse_port == PSE_GDM3_PORT) {

@@ -145,9 +145,13 @@ int main(void)
 	struct net_device wlan = { .netdev_ops = &wlan_ops, .wcid = 73 };
 	struct net_device other = { .netdev_ops = &wlan_ops, .wcid = 81,
 		.rx_index = 2, .tx_index = 2 };
+	struct net_device unattached = { .netdev_ops = &wlan_ops,
+		.rx_index = -1, .tx_index = -1 };
 	struct net_device ext = { .netdev_ops = &ext_ops };
 	struct mtk_soc_data soc = { .ppe_num = 3, .version = 3 };
 	struct mtk_eth eth = { .soc = &soc, .netdev = { &lan, &switch_lan, &wan } };
+	struct mtk_soc_data mt7981 = { .ppe_num = 2, .version = 2 };
+	struct mtk_eth eth_v2 = { .soc = &mt7981, .netdev = { &lan, &switch_lan } };
 	flow_offload_tuple_t tuple = { .l4proto = 6 };
 	int (*prepare[])(struct mtk_eth *, struct mtk_foe_entry *,
 		flow_offload_tuple_t *, flow_offload_tuple_t *,
@@ -201,6 +205,25 @@ int main(void)
 			rx_queries = tx_queries = 0;
 			CHECK(!prepare[family](&eth, &entry, &tuple, &tuple, &src, &dest, &ppe, &wed));
 			CHECK(!rx_queries && !tx_queries && wed.rx_index == -1);
+		}
+		{
+			flow_offload_hw_path_t src = { .dev = &unattached };
+			flow_offload_hw_path_t dest = { .dev = &unattached };
+			struct mtk_ppe_wed_flow wed = { .tx_index = -1, .rx_index = -1 };
+			struct mtk_foe_entry entry;
+			int ppe;
+
+			/* Both stations are on the same AP which booted without WED. */
+			CHECK(prepare[family](&eth_v2, &entry, &tuple, &tuple, &src, &dest, &ppe, &wed) == -EOPNOTSUPP);
+			src.flags = dest.flags = FLOW_OFFLOAD_PATH_WED_DIS;
+			CHECK(prepare[family](&eth_v2, &entry, &tuple, &tuple, &src, &dest, &ppe, &wed) == -EOPNOTSUPP);
+
+			dest.dev = &lan;
+			dest.flags = 0;
+			CHECK(!prepare[family](&eth_v2, &entry, &tuple, &tuple, &src, &dest, &ppe, &wed));
+			CHECK(entry.port == PSE_GDM1_PORT && wed.rx_index == -1);
+			CHECK(!prepare[family](&eth_v2, &entry, &tuple, &tuple, &dest, &src, &ppe, &wed));
+			CHECK(entry.port == PSE_ADMA_PORT && wed.tx_index == -1);
 		}
 	}
 	printf("NATflow WED paths: %d checks passed\n", checks);
