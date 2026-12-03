@@ -1,6 +1,6 @@
 # 硬件转发与 natflow 后端
 
-本表描述当前 X-Wrt 驱动允许安装的流。MediaTek、ramips、Airoha 使用 Linux 6.18 的 netdevice 回调，ZX279133 使用 Linux 7.3 的 NPPT 异步接口。前端按 feeds/x 固定的 natflow `20261227` 核对。[natflow 源码](https://github.com/ptpt52/natflow/tree/20261227)
+本表描述当前 X-Wrt 驱动允许安装的流。MediaTek、ramips、Airoha 使用 Linux 6.18 的 netdevice 回调，ZX279133 使用 Linux 7.3 的 NPPT 异步接口。前端使用 feeds/x 固定的 natflow `20261227`，无线驱动使用 mt76 `20261231`。[natflow 源码](https://github.com/ptpt52/natflow/tree/20261227) · [mt76 源码](https://github.com/ptpt52/mt76/tree/20261231)
 
 | 目标与芯片 | 数据面 | 有线与无线的边界 | 建流与统计 |
 | --- | --- | --- | --- |
@@ -33,5 +33,7 @@ python3 target/linux/mediatek/tests/natflow-wed.py
 python3 target/linux/airoha/tests/natflow-pon.py "$AIROHA_KERNEL"
 python3 target/linux/zte/tests/natflow-nppt.py --natflow "$NATFLOW_SRC" --require-macvlan-pppoe
 ```
+
+以太网和 natflow 审核回放了 Linux 6.18.64 的 mediatek、ramips、airoha 补丁栈和 Linux 7.3.1 的 zte 补丁栈，变更的补丁均通过零 fuzz 应用。四个目标的 15 个子目标配置都通过了以太网驱动交叉编译和配套 `natflow.o` 链接。AN7563、AN7583 另验证了移除 995 后的原生驱动构建，PON 撤流回归在两种补丁组合下均通过。本轮未构建完整镜像，实机验收待完成。
 
 变更 PPE、固件或前端版本后，板测应同时核对双向表项、出口抓包与计数。MT7622 检查索引大于 4095 的 CPU 回送，MT7621 检查空闲流恢复及计数组复用，Filogic 检查跨 bank 和 WED 切换，Airoha 检查 PON 重映射及无线撤流，ZX279133 检查第二方向安装失败后首方向的表项和最终计数。
