@@ -33,6 +33,7 @@ ifneq ($(OPENWRT_BUILD),1)
   include $(TOPDIR)/include/toplevel.mk
 else
   include rules.mk
+  include $(INCLUDE_DIR)/version.mk
   include $(INCLUDE_DIR)/depends.mk
   include $(INCLUDE_DIR)/subdir.mk
   include target/Makefile
@@ -105,10 +106,14 @@ prereq: $(target/stamp-prereq) tmp/.prereq_packages
 
 $(BIN_DIR)/profiles.json: FORCE
 	$(if $(CONFIG_JSON_OVERVIEW_IMAGE_INFO), \
-		mkdir -p $(BIN_DIR) $(TMP_DIR); \
+		mkdir -p $(BIN_DIR); \
+		PROFILE_TARGET="$(BOARD)/$(SUBTARGET)" \
+		PROFILE_VERSION_NUMBER="$(VERSION_NUMBER)" \
+		PROFILE_VERSION_CODE="$(VERSION_CODE)" \
+		VERSION_DIST_SANITIZED="$(VERSION_DIST_SANITIZED)" \
+		VERSION_FILENAMES="$(CONFIG_VERSION_FILENAMES)" \
 		WORK_DIR=$(BUILD_DIR)/json_info_files \
-			$(SCRIPT_DIR)/json_overview_image_info.py $(TMP_DIR)/.profiles.json && \
-		$(call cp_if_changed,$(TMP_DIR)/.profiles.json,$@) \
+			$(SCRIPT_DIR)/json_overview_image_info.py $@ \
 	)
 
 json_overview_image_info: $(BIN_DIR)/profiles.json
