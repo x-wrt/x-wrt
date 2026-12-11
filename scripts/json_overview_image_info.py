@@ -22,10 +22,13 @@ output = {}
 
 
 def get_initial_output(image_info):
-    # preserve existing profiles.json
+    # Keep profiles built separately for the same target and firmware version.
     if output_path.is_file():
         profiles = json.loads(output_path.read_text())
-        if profiles["version_code"] == image_info["version_code"]:
+        if all(
+            profiles.get(key) == image_info[key]
+            for key in ("target", "version_number", "version_code")
+        ):
             return profiles
     return image_info
 
