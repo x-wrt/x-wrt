@@ -1,0 +1,45 @@
+Subject: [PATCH] fs: handle unsupported fchmodat nofollow on directories and files
+
+On older glibc, fchmodat with AT_SYMLINK_NOFOLLOW fails with EOPNOTSUPP
+even for directories and regular files. This breaks shared directory
+updates and restoring setuid or setgid bits after chown. Open the object
+with O_NOFOLLOW and check its type before applying fchmod.
+
+--- a/libapk/fs_fsys.c
++++ b/libapk/fs_fsys.c
+@@ -473,13 +473,34 @@
+ 	}
+ }
+ 
++static int fsys_chmod_nofollow(int atfd, const char *pathname, mode_t mode)
++{
++	mode_t perm = mode & 07777;
++	int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
++	struct stat st;
++	int fd, ret = -1;
++
++	if (fchmodat(atfd, pathname, perm, AT_SYMLINK_NOFOLLOW) == 0) return 0;
++	if (errno != EOPNOTSUPP) return -1;
++
++	/* Directory ACLs may lack file type bits. Only relax O_DIRECTORY
++	 * for regular files, and avoid blocking if a FIFO was substituted. */
++	flags |= S_ISREG(mode) ? O_NONBLOCK | O_NOCTTY : O_DIRECTORY;
++	fd = openat(atfd, pathname, flags);
++	if (fd < 0) return -1;
++	if (!S_ISREG(mode) || (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)))
++		ret = fchmod(fd, perm);
++	close(fd);
++	return ret;
++}
++
+ static int fsys_fixup_permissions(int atfd, const char *pathname, mode_t mode, uid_t uid, gid_t gid, bool reset_mode, unsigned int extract_flags)
+ {
+ 	int ret = 0;
+ 
+ 	if (extract_flags & APK_FSEXTRACTF_NO_CHOWN) return 0;
+ 	if (fchownat(atfd, pathname, uid, gid, AT_SYMLINK_NOFOLLOW) < 0) ret |= APK_EXTRACTW_OWNER;
+-	if ((reset_mode || (mode & 07000) != 0) && fchmodat(atfd, pathname, mode & 07777, AT_SYMLINK_NOFOLLOW) < 0) ret |= APK_EXTRACTW_PERMISSION;
++	if ((reset_mode || (mode & 07000) != 0) && fsys_chmod_nofollow(atfd, pathname, mode) < 0) ret |= APK_EXTRACTW_PERMISSION;
+ 	return ret;
+ }
+ 
