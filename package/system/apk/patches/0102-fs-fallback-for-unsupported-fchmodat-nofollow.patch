@@ -1,0 +1,40 @@
+Subject: [PATCH] fs: handle unsupported fchmodat nofollow on directories
+
+On older glibc, fchmodat with AT_SYMLINK_NOFOLLOW fails with EOPNOTSUPP
+even on real directories. This breaks rootfs installation when packages
+share directories. Fall back to fchmod on a directory opened with
+O_NOFOLLOW so a symlink cannot redirect the permission change.
+
+--- a/libapk/fs_fsys.c
++++ b/libapk/fs_fsys.c
+@@ -473,13 +473,29 @@
+ 	}
+ }
+ 
++static int fsys_chmod_nofollow(int atfd, const char *pathname, mode_t mode)
++{
++	int fd, ret;
++
++	if (fchmodat(atfd, pathname, mode, AT_SYMLINK_NOFOLLOW) == 0) return 0;
++	if (errno != EOPNOTSUPP) return -1;
++
++	/* Older glibc rejects AT_SYMLINK_NOFOLLOW even for directories.
++	 * Pin the directory before changing its mode, never follow a link. */
++	fd = openat(atfd, pathname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++	if (fd < 0) return -1;
++	ret = fchmod(fd, mode);
++	close(fd);
++	return ret;
++}
++
+ static int fsys_fixup_permissions(int atfd, const char *pathname, mode_t mode, uid_t uid, gid_t gid, bool reset_mode, unsigned int extract_flags)
+ {
+ 	int ret = 0;
+ 
+ 	if (extract_flags & APK_FSEXTRACTF_NO_CHOWN) return 0;
+ 	if (fchownat(atfd, pathname, uid, gid, AT_SYMLINK_NOFOLLOW) < 0) ret |= APK_EXTRACTW_OWNER;
+-	if ((reset_mode || (mode & 07000) != 0) && fchmodat(atfd, pathname, mode & 07777, AT_SYMLINK_NOFOLLOW) < 0) ret |= APK_EXTRACTW_PERMISSION;
++	if ((reset_mode || (mode & 07000) != 0) && fsys_chmod_nofollow(atfd, pathname, mode & 07777) < 0) ret |= APK_EXTRACTW_PERMISSION;
+ 	return ret;
+ }
+ 
