@@ -796,7 +796,7 @@ define Device/bananapi_bpi-r3-mini
   PAGESIZE := 2048
   KERNEL_IN_UBI := 1
   UBOOTENV_IN_UBI := 1
-  IMAGES := snand-factory.bin sysupgrade.itb
+  IMAGES := sysupgrade.itb
 ifeq ($(DUMP),)
   IMAGE_SIZE := $$(shell expr 64 + $$(CONFIG_TARGET_ROOTFS_PARTSIZE))m
 endif
