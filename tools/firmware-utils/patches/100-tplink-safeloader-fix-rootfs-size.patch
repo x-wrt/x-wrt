@@ -1,0 +1,23 @@
+Subject: tplink-safeloader: calculate rootfs space relative to firmware
+
+Subtracting the absolute file-system address from the firmware length
+counts the firmware start twice. This loses 192 KiB on the Archer C60
+v2 and v3. Use the offset within firmware after factory alignment and
+check that the padding still fits before subtracting.
+
+Fixes: 408c54b02f6a ("firmware-utils: tplink-safeloader: add dynamic partitions")
+--- a/src/tplink-safeloader.c
++++ b/src/tplink-safeloader.c
+@@ -4012,7 +4012,11 @@ static void build_image(const char *output,
+ 		if (!sysupgrade)
+ 			file_system_partition->base = ALIGN(firmware_partition->base + kernel.st_size, 0x10000);
+ 
+-		file_system_partition->size = firmware_partition->size - file_system_partition->base;
++		uint32_t rootfs_offset = file_system_partition->base - firmware_partition->base;
++		if (rootfs_offset > firmware_partition->size)
++			error(1, 0, "aligned kernel exceeds firmware partition");
++
++		file_system_partition->size = firmware_partition->size - rootfs_offset;
+ 
+ 		os_image_partition->name = info->partition_names.os_image;
+ 
