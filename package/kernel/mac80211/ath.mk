@@ -7,6 +7,7 @@ PKG_CONFIG_DEPENDS += \
 	CONFIG_PACKAGE_ATH_DFS \
 	CONFIG_PACKAGE_ATH_SPECTRAL \
 	CONFIG_PACKAGE_ATH_DYNACK \
+	CONFIG_PACKAGE_ATH9K_DEBUGFS \
 	CONFIG_ATH9K_HWRNG \
 	CONFIG_ATH9K_SUPPORT_PCOEM \
 	CONFIG_ATH9K_TX99 \
@@ -18,7 +19,6 @@ PKG_CONFIG_DEPENDS += \
 
 ifdef CONFIG_PACKAGE_MAC80211_DEBUGFS
   config-y += \
-	ATH9K_DEBUGFS \
 	ATH9K_HTC_DEBUGFS \
 	ATH10K_DEBUGFS \
 	ATH11K_DEBUGFS \
@@ -46,6 +46,7 @@ config-$(CONFIG_PACKAGE_ATH_DEBUG) += ATH_DEBUG ATH10K_DEBUG ATH11K_DEBUG ATH12K
 config-$(CONFIG_PACKAGE_ATH_DFS) += ATH9K_DFS_CERTIFIED ATH10K_DFS_CERTIFIED
 config-$(CONFIG_PACKAGE_ATH_SPECTRAL) += ATH9K_COMMON_SPECTRAL ATH10K_SPECTRAL ATH11K_SPECTRAL
 config-$(CONFIG_PACKAGE_ATH_DYNACK) += ATH9K_DYNACK
+config-$(CONFIG_PACKAGE_ATH9K_DEBUGFS) += ATH9K_DEBUGFS
 config-$(call config_package,ath9k) += ATH9K
 config-$(call config_package,ath9k-common) += ATH9K_COMMON
 config-$(call config_package,owl-loader) += ATH9K_PCI_NO_EEPROM
@@ -234,6 +235,14 @@ endef
 
 define KernelPackage/ath9k/config
 
+	config PACKAGE_ATH9K_DEBUGFS
+		bool "Export ath9k internals in DebugFS"
+		depends on PACKAGE_kmod-ath9k && PACKAGE_MAC80211_DEBUGFS
+		default y
+		help
+		  Enable ath9k statistics and debugging controls, including
+		  the chanbw interface for narrow channels.
+
 	config ATH9K_HWRNG
 		bool "Add wireless noise as source of randomness to kernel entropy pool"
 		depends on PACKAGE_kmod-ath9k
@@ -245,9 +254,9 @@ define KernelPackage/ath9k/config
 		depends on PACKAGE_kmod-ath9k
 		default y if (x86_64 || i386)
 
-       config ATH9K_TX99
-               bool "Enable TX99 support (WARNING: testing only, breaks normal operation!)"
-               depends on PACKAGE_kmod-ath9k
+	config ATH9K_TX99
+		bool "Enable TX99 support (WARNING: testing only, breaks normal operation!)"
+		depends on PACKAGE_ATH9K_DEBUGFS
 
 	config ATH9K_UBNTHSR
 		bool "Support for Ubiquiti UniFi Outdoor+ access point"
