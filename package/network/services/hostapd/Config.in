@@ -17,6 +17,15 @@ config WPA_MSG_MIN_PRIORITY
 		4 = warnings
 		5 = errors
 
+config WPA_PRINTF_MIN_PRIORITY
+	int "Minimum priority for wpa_printf() log messages"
+	depends on PACKAGE_hostapd-common
+	range 0 5
+	default WPA_MSG_MIN_PRIORITY
+	help
+	  Set this to 4 to keep only warnings and errors from wpa_printf().
+	  Control interface events use WPA_MSG_MIN_PRIORITY independently.
+
 config WPA_WOLFSSL
 	bool
 	default PACKAGE_wpa-supplicant-wolfssl ||\
