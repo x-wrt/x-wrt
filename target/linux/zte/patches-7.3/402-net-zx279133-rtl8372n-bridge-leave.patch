@@ -1,0 +1,77 @@
+Subject: net: zte: purge stale RTL8372N dynamic entries on bridge leave
+
+On the SR1010, the RTL8372N can retain a learned MAC after a port
+flush under load. Once the port is isolated, unicast to that MAC can
+no longer reach the software bridge, even for new connections.
+
+After DSA disables learning and fast-ages a departing port, walk the
+remaining unicast entries and clear only dynamic ones on that port.
+Treat a wrapped NEXT_UC cursor as the end of the table.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-rtl8372n.c
++++ b/drivers/net/ethernet/zte/zx279133-rtl8372n.c
+@@ -1676,8 +1676,9 @@
+ 		return -ENOENT;
+ 
+ 	*address = ctrl & RTL8372N_L2_MAX_ADDRESS;
++	/* NEXT_UC wraps to the first entry at the end of the table. */
+ 	if (*address < start)
+-		return -EIO;
++		return -ENOENT;
+ 	ret = rtl8372n_read_reg(mdiodev, RTL8372N_TABLE_READ_DATA0,
+ 				&words[0]);
+ 	if (ret)
+@@ -5254,6 +5255,35 @@
+ 	return ret;
+ }
+ 
++/* Called with learning disabled and the MDIO bus locked. */
++static int rtl8372n_l2_purge_port(struct mdio_device *mdiodev, int port)
++{
++	u16 start = 0, entry;
++	u32 words[3];
++	int ret;
++
++	while (start <= RTL8372N_L2_MAX_ADDRESS) {
++		unsigned int spa;
++
++		ret = rtl8372n_l2_next_uc(mdiodev, start, &entry, words);
++		if (ret == -ENOENT)
++			return 0;
++		if (ret)
++			return ret;
++
++		start = entry + 1;
++		spa = (words[1] >> 30) | ((words[2] & 3) << 2);
++		if (spa != port || (words[2] & BIT(16)))
++			continue;
++
++		ret = rtl8372n_l2_clear(mdiodev, entry);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static void zx279133_rtl8372n_port_fast_age(struct dsa_switch *ds, int port)
+ {
+ 	struct zx279133_rtl8372n *priv = ds->priv;
+@@ -5264,6 +5294,15 @@
+ 
+ 	ret = rtl8372n_l2_flush_dynamic(priv, port,
+ 					RTL8372N_L2_FLUSH_MODE_PORT, 0);
++	/* DSA disables learning before fast ageing a departing port.
++	 * Under load, a learned MAC can survive the hardware flush and
++	 * prevent unicast from reaching the CPU after port isolation.
++	 */
++	if (!ret && !dsa_port_bridge_dev_get(dsa_to_port(ds, port))) {
++		mutex_lock(&priv->switch_mdiodev->bus->mdio_lock);
++		ret = rtl8372n_l2_purge_port(priv->switch_mdiodev, port);
++		mutex_unlock(&priv->switch_mdiodev->bus->mdio_lock);
++	}
+ 	if (ret)
+ 		dev_err(ds->dev, "failed to flush dynamic FDB on port %d: %d\n",
+ 			port, ret);
