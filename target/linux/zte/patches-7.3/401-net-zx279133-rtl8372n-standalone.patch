@@ -1,0 +1,59 @@
+Subject: net: zte: disable RTL8372N learning on standalone and CPU ports
+
+The software bridge forwards frames between isolated ports via CPU port 8.
+The switch can learn a client MAC on port 8 in FID 0 and then discard
+unicast traffic from the CPU to that client until the entry ages out.
+
+Disable learning and flush dynamic entries on the CPU and user ports.
+Enable flooding within the existing user port isolation masks. A hardware
+bridge can still enable user port learning through port_bridge_flags.
+
+---
+
+--- a/drivers/net/ethernet/zte/zx279133-rtl8372n.c
++++ b/drivers/net/ethernet/zte/zx279133-rtl8372n.c
+@@ -5224,6 +5224,36 @@
+ 	return ret;
+ }
+ 
++static int zx279133_rtl8372n_port_setup(struct dsa_switch *ds, int port)
++{
++	const unsigned long flood = BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD;
++	struct switchdev_brport_flags flags = {
++		.mask = BR_LEARNING,
++	};
++	int ret;
++
++	if (dsa_is_user_port(ds, port)) {
++		flags.mask |= flood;
++		flags.val = flood;
++	} else if (!dsa_is_cpu_port(ds, port)) {
++		return 0;
++	}
++
++	/* A software bridge sends frames back through the CPU port with
++	 * their original source address. Learning it there can suppress
++	 * subsequent unicast to that host. Disable learning on both sides
++	 * before flushing dynamic entries left over from bring-up.
++	 */
++	ret = zx279133_rtl8372n_port_bridge_flags(ds, port, flags, NULL);
++	if (!ret)
++		ret = rtl8372n_l2_flush_dynamic(ds->priv, port,
++						RTL8372N_L2_FLUSH_MODE_PORT, 0);
++	if (ret)
++		dev_err(ds->dev, "failed to set up standalone port %d: %d\n",
++			port, ret);
++	return ret;
++}
++
+ static void zx279133_rtl8372n_port_fast_age(struct dsa_switch *ds, int port)
+ {
+ 	struct zx279133_rtl8372n *priv = ds->priv;
+@@ -8025,6 +8055,7 @@
+ 	.devlink_info_get = zx279133_rtl8372n_devlink_info_get,
+ 	.setup = zx279133_rtl8372n_setup,
+ 	.teardown = zx279133_rtl8372n_teardown,
++	.port_setup = zx279133_rtl8372n_port_setup,
+ 	.set_ageing_time = zx279133_rtl8372n_set_ageing_time,
+ 	.port_bridge_join = zx279133_rtl8372n_port_bridge_join,
+ 	.port_bridge_leave = zx279133_rtl8372n_port_bridge_leave,
