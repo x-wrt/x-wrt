@@ -294,7 +294,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  	/* OOBs cannot be retrieved so external/on-host ECC engine won't work */
  	if (spinand->set_cont_read) {
  		/*
-@@ -1102,18 +1138,23 @@
+@@ -1110,18 +1146,23 @@
  		.ooblen = sizeof(marker),
  		.ooboffs = 0,
  		.oobbuf.in = marker,
@@ -322,7 +322,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  
  	if (marker[0] != 0xff || marker[1] != 0xff)
  		return true;
-@@ -1183,6 +1224,9 @@
+@@ -1192,6 +1233,9 @@
  	struct spinand_device *spinand = nand_to_spinand(nand);
  	u8 status;
  	int ret;
@@ -332,7 +332,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  
  	ret = spinand_select_target(spinand, pos->target);
  	if (ret)
-@@ -1647,6 +1691,8 @@
+@@ -1656,6 +1700,8 @@
  		spinand->id.len = 1 + table[i].devid.len;
  		spinand->select_target = table[i].select_target;
  		spinand->configure_chip = table[i].configure_chip;
@@ -341,7 +341,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  		spinand->set_cont_read = table[i].set_cont_read;
  		spinand->fact_otp = &table[i].fact_otp;
  		spinand->user_otp = &table[i].user_otp;
-@@ -1828,11 +1874,44 @@
+@@ -1833,11 +1879,44 @@
  	return 0;
  }
  
@@ -386,7 +386,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  
  	ret = spinand_read_cfg(spinand);
  	if (ret)
-@@ -1854,6 +1933,18 @@
+@@ -1859,6 +1938,18 @@
  	if (ret)
  		goto manuf_cleanup;
  
@@ -405,7 +405,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  	/* After power up, all blocks are locked, so unlock them here. */
  	for (i = 0; i < nand->memorg.ntargets; i++) {
  		ret = spinand_select_target(spinand, i);
-@@ -1878,16 +1969,31 @@
+@@ -1883,16 +1974,31 @@
  	struct spinand_device *spinand = mtd_to_spinand(mtd);
  	int ret;
  
@@ -442,7 +442,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  
  static int spinand_mtd_suspend(struct mtd_info *mtd)
  {
-@@ -1962,14 +2068,28 @@
+@@ -1967,14 +2073,28 @@
  	if (ret)
  		goto err_manuf_cleanup;
  
@@ -472,7 +472,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  
  	/*
  	 * Continuous read can only be enabled with an on-die ECC engine, so the
-@@ -1990,7 +2110,8 @@
+@@ -1995,7 +2115,8 @@
  	mtd->_suspend = spinand_mtd_suspend;
  	mtd->_resume = spinand_mtd_resume;
  
@@ -482,7 +482,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  		ret = spinand_set_mtd_otp_ops(spinand);
  		if (ret)
  			goto err_cleanup_ecc_engine;
-@@ -2013,6 +2134,9 @@
+@@ -2018,6 +2139,9 @@
  	mtd->ecc_strength = nanddev_get_ecc_conf(nand)->strength;
  	mtd->ecc_step_size = nanddev_get_ecc_conf(nand)->step_size;
  	mtd->bitflip_threshold = DIV_ROUND_UP(mtd->ecc_strength * 3, 4);
@@ -492,7 +492,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  
  	ret = spinand_create_dirmaps(spinand);
  	if (ret) {
-@@ -2022,6 +2146,9 @@
+@@ -2027,6 +2151,9 @@
  		goto err_cleanup_ecc_engine;
  	}
  
@@ -502,7 +502,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  	return 0;
  
  err_cleanup_ecc_engine:
-@@ -2052,8 +2179,12 @@
+@@ -2057,8 +2184,12 @@
  
  static int spinand_probe(struct spi_mem *mem)
  {
@@ -515,7 +515,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  	int ret;
  
  	spinand = devm_kzalloc(&mem->spi->dev, sizeof(*spinand),
-@@ -2062,6 +2193,10 @@
+@@ -2067,6 +2198,10 @@
  		return -ENOMEM;
  
  	spinand->spimem = mem;
@@ -526,7 +526,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  	spi_mem_set_drvdata(mem, spinand);
  	spinand_set_of_node(spinand, mem->spi->dev.of_node);
  	mutex_init(&spinand->lock);
-@@ -2072,7 +2207,24 @@
+@@ -2077,7 +2212,24 @@
  	if (ret)
  		return ret;
  
@@ -764,7 +764,7 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
   * @cont_read_possible: Field filled by the core once the whole system
   *		configuration is known to tell whether continuous reads are
   *		suitable to use or not in general with this chip/configuration.
-@@ -778,10 +791,14 @@
+@@ -781,10 +794,14 @@
   * @user_otp: SPI NAND user OTP info.
   * @read_retries: the number of read retry modes supported
   * @set_read_retry: Enable/disable the read retry feature
@@ -779,12 +779,12 @@ Subject: [PATCH] mtd: support SR1010 SPI NAND layout and bad blocks
  	struct spi_mem *spimem;
  	struct mutex lock;
  	struct spinand_id id;
-@@ -809,6 +826,8 @@
+@@ -812,6 +829,8 @@
  
  	int (*configure_chip)(struct spinand_device *spinand,
  			      enum spinand_bus_interface iface);
 +	int (*prepare_read_only)(struct spinand_device *spinand);
 +	int (*check_read_only)(struct spinand_device *spinand);
  	bool cont_read_possible;
+ 	bool needs_cont_read_op;
  	int (*set_cont_read)(struct spinand_device *spinand,
- 			     bool enable);

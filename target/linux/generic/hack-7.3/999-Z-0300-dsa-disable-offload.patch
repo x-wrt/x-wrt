@@ -41,7 +41,7 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
  	return false;
 --- a/include/net/dsa.h
 +++ b/include/net/dsa.h
-@@ -773,12 +773,16 @@ struct net_device *dsa_port_to_bridge_po
+@@ -770,12 +770,16 @@ struct net_device *dsa_port_to_bridge_po
  static inline struct net_device *
  dsa_port_bridge_dev_get(const struct dsa_port *dp)
  {
@@ -452,7 +452,7 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
  	/* We are called from dsa_user_switchdev_blocking_event(),
 --- a/net/dsa/user.c
 +++ b/net/dsa/user.c
-@@ -3639,7 +3639,7 @@ dsa_fdb_offload_notify(struct dsa_switch
+@@ -3634,7 +3634,7 @@ dsa_fdb_offload_notify(struct dsa_switch
  
  	info.addr = switchdev_work->addr;
  	info.vid = switchdev_work->vid;
@@ -461,7 +461,7 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
  	call_switchdev_notifiers(SWITCHDEV_FDB_OFFLOADED,
  				 switchdev_work->orig_dev, &info.info, NULL);
  }
-@@ -3686,6 +3686,8 @@ static void dsa_user_switchdev_event_wor
+@@ -3681,6 +3681,8 @@ static void dsa_user_switchdev_event_wor
  			dev_err(ds->dev,
  				"port %d failed to delete %pM vid %d from fdb: %d\n",
  				dp->index, addr, vid, err);
@@ -470,7 +470,7 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
  		}
  
  		break;
-@@ -3794,6 +3796,13 @@ static int dsa_user_switchdev_event(stru
+@@ -3789,6 +3791,13 @@ static int dsa_user_switchdev_event(stru
  		return notifier_from_errno(err);
  	case SWITCHDEV_FDB_ADD_TO_DEVICE:
  	case SWITCHDEV_FDB_DEL_TO_DEVICE:
