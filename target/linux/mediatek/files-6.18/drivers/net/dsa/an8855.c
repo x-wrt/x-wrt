@@ -206,28 +206,27 @@ static int an8855_update_port_member(struct dsa_switch *ds, int port,
 			continue;
 
 		other_isolated = !!(priv->port_isolated_map & BIT(dp->index));
-		port_mask |= BIT(dp->index);
-		/* Add/remove this port to the portvlan mask of the other
-		 * ports in the bridge
-		 */
-		if (join && !(isolated && other_isolated))
+
+		/* Apply the same isolation rule in both directions. */
+		if (join && !(isolated && other_isolated)) {
+			port_mask |= BIT(dp->index);
 			ret = regmap_set_bits(priv->regmap,
 					      AN8855_PORTMATRIX_P(dp->index),
 					      FIELD_PREP(AN8855_USER_PORTMATRIX,
 							 BIT(port)));
-		else
+		} else {
 			ret = regmap_clear_bits(priv->regmap,
 						AN8855_PORTMATRIX_P(dp->index),
 						FIELD_PREP(AN8855_USER_PORTMATRIX,
 							   BIT(port)));
+		}
 		if (ret)
 			return ret;
 	}
 
-	/* Add/remove all other ports to this port's portvlan mask */
+	/* On leave the user mask is empty. Preserve the CPU port. */
 	return regmap_update_bits(priv->regmap, AN8855_PORTMATRIX_P(port),
-				  AN8855_USER_PORTMATRIX,
-				  join ? port_mask : ~port_mask);
+				  AN8855_USER_PORTMATRIX, port_mask);
 }
 
 static int an8855_port_pre_bridge_flags(struct dsa_switch *ds, int port,
@@ -289,6 +288,12 @@ static int an8855_port_bridge_flags(struct dsa_switch *ds, int port,
 			priv->port_isolated_map |= BIT(port);
 		else
 			priv->port_isolated_map &= ~BIT(port);
+
+		/* DSA also clears BR_ISOLATED after the port left the bridge.
+		 * A NULL bridge would match every standalone user port.
+		 */
+		if (!bridge_dev)
+			return 0;
 
 		ret = an8855_update_port_member(ds, port, bridge_dev, true);
 		if (ret)
