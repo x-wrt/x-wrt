@@ -49,7 +49,7 @@ Subject: [PATCH] serial: pl011: support the ZX279133 UART
  #include <linux/sizes.h>
  #include <linux/io.h>
  #include <linux/acpi.h>
-@@ -2774,6 +2775,21 @@
+@@ -2799,6 +2800,21 @@
  	uart_console_write(&dev->port, s, n, pl011_putc);
  }
  
@@ -71,7 +71,7 @@ Subject: [PATCH] serial: pl011: support the ZX279133 UART
  #ifdef CONFIG_CONSOLE_POLL
  static int pl011_getc(struct uart_port *port)
  {
-@@ -2862,6 +2878,27 @@
+@@ -2887,6 +2903,27 @@
  
  OF_EARLYCON_DECLARE(pl011, "arm,sbsa-uart", sbsa_uart_early_console_setup);
  
@@ -99,7 +99,7 @@ Subject: [PATCH] serial: pl011: support the ZX279133 UART
  /*
   * On Qualcomm Datacenter Technologies QDF2400 SOCs affected by
   * Erratum 44, traditional earlycon can be enabled by specifying
-@@ -3026,6 +3063,7 @@
+@@ -3051,6 +3088,7 @@
  {
  	struct uart_amba_port *uap;
  	struct vendor_data *vendor = id->data;
@@ -107,7 +107,7 @@ Subject: [PATCH] serial: pl011: support the ZX279133 UART
  	int portnr, ret;
  	u32 val;
  
-@@ -3037,6 +3075,17 @@
+@@ -3062,6 +3100,17 @@
  			   GFP_KERNEL);
  	if (!uap)
  		return -ENOMEM;
@@ -125,7 +125,7 @@ Subject: [PATCH] serial: pl011: support the ZX279133 UART
  
  	uap->clk = devm_clk_get(&dev->dev, NULL);
  	if (IS_ERR(uap->clk))
-@@ -3245,6 +3294,7 @@
+@@ -3270,6 +3319,7 @@
  };
  
  static const struct amba_id pl011_ids[] = {

@@ -11,7 +11,7 @@ including Module.symvers.
 
 ```sh
 out=$(mktemp -d)
-./build.sh /path/to/linux-7.3.1 "$out"
+./build.sh /path/to/linux-7.3.10 "$out"
 ```
 
 Copy `$out/sr1010_l2.ko` and `watch.sh` into a private directory under
