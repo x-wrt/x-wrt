@@ -227,7 +227,7 @@ static int an8855_update_port_member(struct dsa_switch *ds, int port,
 	/* Add/remove all other ports to this port's portvlan mask */
 	return regmap_update_bits(priv->regmap, AN8855_PORTMATRIX_P(port),
 				  AN8855_USER_PORTMATRIX,
-				  join ? port_mask : ~port_mask);
+				  join ? port_mask : 0);
 }
 
 static int an8855_port_pre_bridge_flags(struct dsa_switch *ds, int port,
@@ -289,6 +289,12 @@ static int an8855_port_bridge_flags(struct dsa_switch *ds, int port,
 			priv->port_isolated_map |= BIT(port);
 		else
 			priv->port_isolated_map &= ~BIT(port);
+
+		/* DSA also clears BR_ISOLATED after the port left the bridge.
+		 * A NULL bridge would match every standalone user port.
+		 */
+		if (!bridge_dev)
+			return 0;
 
 		ret = an8855_update_port_member(ds, port, bridge_dev, true);
 		if (ret)
