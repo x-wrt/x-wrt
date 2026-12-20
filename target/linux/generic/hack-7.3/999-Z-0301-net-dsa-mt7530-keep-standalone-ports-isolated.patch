@@ -1,0 +1,25 @@
+From: Chen Minqiang <ptpt52@gmail.com>
+Subject: [PATCH] net: dsa: mt7530: keep standalone ports isolated on bridge leave
+
+When DSA clears BR_ISOLATED after bridge leave, the port no longer
+has a bridge. Passing NULL to mt7530_update_port_member() would match
+every standalone port and reconnect them in the forwarding matrix.
+
+Clear the cached isolation flag but keep the CPU-only matrix that
+mt7530_port_bridge_leave() installed.
+
+Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
+---
+--- a/drivers/net/dsa/mt7530.c
++++ b/drivers/net/dsa/mt7530.c
+@@ -1603,6 +1603,10 @@ mt7530_port_bridge_flags(struct dsa_swit
+ 
+ 		priv->ports[port].isolated = !!(flags.val & BR_ISOLATED);
+ 
++		/* A NULL bridge would match every standalone port. */
++		if (!bridge_dev)
++			return 0;
++
+ 		mutex_lock(&priv->reg_mutex);
+ 		mt7530_update_port_member(priv, port, bridge_dev, true);
+ 		mutex_unlock(&priv->reg_mutex);
