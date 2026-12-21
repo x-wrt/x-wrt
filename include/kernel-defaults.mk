@@ -67,6 +67,7 @@ ifeq ($(CONFIG_TARGET_ROOTFS_INITRAMFS),y)
 
   define Kernel/SetInitramfs
 	{ \
+		set -e; \
 		rm -f $(2)/.config.prev; \
 		mv $(2)/.config $(2)/.config.old; \
 		$(call Kernel/SetInitramfs/PreConfigure,$(1),$(2)); \
@@ -181,13 +182,25 @@ endif
 # $2: Per Device Rootfs ID
 # $3: Custom LINUX_DIR (optional)
 define Kernel/CopyImage
-	cmp -s $(if $(3),$(3),$(LINUX_DIR)$(2))/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).debug$(2) || { \
-		$(KERNEL_CROSS)objcopy -O binary $(OBJCOPY_STRIP) -S $(if $(3),$(3),$(LINUX_DIR)$(2))/vmlinux $(LINUX_KERNEL)$(1)$(2); \
-		$(KERNEL_CROSS)objcopy $(OBJCOPY_STRIP) -S $(if $(3),$(3),$(LINUX_DIR)$(2))/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).elf$(2); \
-		$(CP) $(if $(3),$(3),$(LINUX_DIR)$(2))/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).debug$(2); \
+	$(call Kernel/CopyImageFrom,$(1),$(2),$(or $(3),$(LINUX_DIR)$(2)))
+endef
+
+# The debug copy marks a successful objcopy pair. Boot images can change
+# independently of vmlinux, so check them even on a cache hit.
+define Kernel/CopyImageFrom
+	{ \
+		set -e; \
+		if [ ! -s $(LINUX_KERNEL)$(1)$(2) ] || [ ! -s $(KERNEL_BUILD_DIR)/vmlinux$(1).elf$(2) ] || \
+		   ! cmp -s $(3)/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).debug$(2); then \
+			rm -f $(KERNEL_BUILD_DIR)/vmlinux$(1).debug$(2); \
+			$(KERNEL_CROSS)objcopy -O binary $(OBJCOPY_STRIP) -S $(3)/vmlinux $(LINUX_KERNEL)$(1)$(2); \
+			$(KERNEL_CROSS)objcopy $(OBJCOPY_STRIP) -S $(3)/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).elf$(2); \
+			$(CP) $(3)/vmlinux $(KERNEL_BUILD_DIR)/vmlinux$(1).debug$(2); \
+		fi; \
 		$(foreach k, \
 			$(if $(KERNEL_IMAGES),$(KERNEL_IMAGES),$(filter-out vmlinux dtbs,$(KERNELNAME))), \
-			$(CP) $(if $(3),$(3),$(LINUX_DIR)$(2))/arch/$(LINUX_KARCH)/boot/$(IMAGES_DIR)/$(k) $(KERNEL_BUILD_DIR)/$(k)$(1)$(2); \
+			cmp -s $(3)/arch/$(LINUX_KARCH)/boot/$(IMAGES_DIR)/$(k) $(KERNEL_BUILD_DIR)/$(k)$(1)$(2) || \
+				$(CP) $(3)/arch/$(LINUX_KARCH)/boot/$(IMAGES_DIR)/$(k) $(KERNEL_BUILD_DIR)/$(k)$(1)$(2); \
 		) \
 	}
 endef
@@ -200,8 +213,10 @@ endef
 
 define Kernel/PrepareConfigPerRootfs
 	{ \
+		set -e; \
 		[ ! -d "$(1)" ] || rm -rf $(1); \
-		mkdir $(1) && $(CP) -H -T $(LINUX_DIR) $(1); \
+		mkdir $(1); \
+		$(CP) -H -T $(LINUX_DIR) $(1); \
 		touch $(1)/.config; \
 	}
 endef
@@ -238,7 +253,7 @@ define Kernel/CompileImage/Initramfs
 	$(if $(CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE),, \
 		rm -rf $(LINUX_DIR)$(if $(2),$(2),-initramfs)/usr/initramfs_data.cpio*)
 	$(if $(CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE), \
-			$(call locked,{ \
+			$(call locked,$(SHELL) -eo pipefail -c ' \
 				$(if $(call qstrip,$(CONFIG_EXTERNAL_CPIO)), \
 					$(CP) $(CONFIG_EXTERNAL_CPIO) $(KERNEL_BUILD_DIR)/initrd$(2).cpio;,\
 					( cd $(if $(1),$(1),$(TARGET_DIR_INITRAMFS)); find . | LC_ALL=C sort | $(STAGING_DIR_HOST)/bin/cpio --reproducible -o -H newc -R 0:0 > $(KERNEL_BUILD_DIR)/initrd$(2).cpio ); \
@@ -264,7 +279,7 @@ define Kernel/CompileImage/Initramfs
 				$(if $(CONFIG_TARGET_INITRAMFS_COMPRESSION_ZSTD), \
 					$(call Kernel/CacheInitrd,$(2),zstd) \
 					$(STAGING_DIR_HOST)/bin/zstd -T0 -f -o $(KERNEL_BUILD_DIR)/initrd$(2).cpio.zstd $(KERNEL_BUILD_DIR)/initrd$(2).cpio;) \
-			}, gen-cpio$(2));)
+			', gen-cpio$(2));)
 	+$(if $(CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE),true, \
 		$(KERNEL_MAKE) -C $(LINUX_DIR)$(if $(2),$(2),-initramfs) $(KERNEL_MAKEOPTS_IMAGE) $(if $(KERNELNAME),$(KERNELNAME),all))
 	$(call Kernel/CopyImage,-initramfs,$(2),$(if $(CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE),$(LINUX_DIR),$(LINUX_DIR)$(if $(2),$(2),-initramfs)))
