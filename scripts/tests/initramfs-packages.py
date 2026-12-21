@@ -288,5 +288,80 @@ class InitramfsPackagesTest(unittest.TestCase):
                                  ["", str(path / "roots/root-test")])
 
 
+class KernelImageTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="kernel-image-")
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name)
+        self.out = self.path / "out"
+        self.out.mkdir()
+        self.boot = self.path / "linux/arch/arm64/boot/Image"
+        self.boot.parent.mkdir(parents=True)
+        self.boot.write_bytes(b"boot")
+        (self.path / "root").mkdir()
+        (self.path / "root/data").write_bytes(b"data")
+        subprocess.run(["cc", "-c", "-x", "c", "-", "-o", "linux/vmlinux"],
+                       input=b"int value = 1;", cwd=self.path, check=True)
+        # BuildKernel uses eval, while per-device initramfs recipes expand directly.
+        (self.path / "Makefile").write_text(f"""TOPDIR:={ROOT}
+DUMP:=1
+__target_inc:=1
+include $(TOPDIR)/rules.mk
+CONFIG_TARGET_ROOTFS_INITRAMFS:=y
+CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE:=y
+CONFIG_TARGET_INITRAMFS_COMPRESSION_GZIP:=y
+SOURCE_DATE_EPOCH:=1700000000
+KERNEL_BUILD_DIR:=$(CURDIR)/out
+LINUX_DIR:=$(CURDIR)/linux
+KERNEL_CROSS:=
+KERNELNAME:=Image
+LINUX_KARCH:=arm64
+LINUX_KERNEL:=$(KERNEL_BUILD_DIR)/vmlinux
+GENERIC_PLATFORM_DIR:=$(TOPDIR)/target/linux/generic
+TMP_DIR:=$(CURDIR)
+TARGET_DIR_INITRAMFS:=$(CURDIR)/root
+include $(TOPDIR)/include/kernel-defaults.mk
+define Build
+copy:
+\t$(call Kernel/CopyImage)
+endef
+$(eval $(Build))
+prepare:
+\t$(call Kernel/PrepareConfigPerRootfs,$(CURDIR)/extra)
+initrd-%:
+\t$(call Kernel/CompileImage/Initramfs,,.$*)
+""")
+
+    def build(self, *args, success=True):
+        result = subprocess.run(["make", "-s", "--no-print-directory", *args],
+                                cwd=self.path, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+
+    def test_copy_retry(self):
+        self.build("prepare", "CP=false", success=False)
+        self.build("copy", "KERNEL_CROSS=missing-", success=False)
+        self.assertFalse((self.out / "vmlinux.debug").exists())
+        self.build("copy")
+        for name in ("vmlinux", "vmlinux.elf", "Image"):
+            file = self.out / name
+            file.unlink()
+            self.build("copy")
+            self.assertGreater(file.stat().st_size, 0)
+        self.boot.write_bytes(b"new boot")
+        self.build("copy", "KERNEL_CROSS=missing-")
+        self.assertEqual((self.out / "Image").read_bytes(), b"new boot")
+
+    def test_separate_initrd(self):
+        self.build("-j2", "initrd-a", "initrd-b")
+        for suffix in ("a", "b"):
+            self.assertGreater((self.out / f"initrd.{suffix}.cpio.gzip").stat().st_size, 0)
+            self.assertEqual((self.out / f"Image-initramfs.{suffix}").read_bytes(), b"boot")
+        for setting in ("CONFIG_EXTERNAL_CPIO=missing.cpio", "INITRAMFS_INIT_FILE=missing",
+                        "TARGET_DIR_INITRAMFS=missing", "CACHE_RUN=false"):
+            with self.subTest(setting=setting):
+                self.build("initrd-a", setting, success=False)
+        self.build("initrd-a")
+
+
 if __name__ == "__main__":
     unittest.main()
