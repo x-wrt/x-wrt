@@ -170,20 +170,24 @@ static void an8855_port_fast_age(struct dsa_switch *ds, int port)
 	struct an8855_priv *priv = ds->priv;
 	int ret;
 
-	/* Set to clean Dynamic entry */
+	mutex_lock(&priv->reg_mutex);
+
+	/* Match only dynamic entries on this port. */
 	ret = regmap_write(priv->regmap, AN8855_ATA2, AN8855_ATA2_TYPE);
 	if (ret)
-		return;
+		goto out;
 
-	/* Set Port */
 	ret = regmap_write(priv->regmap, AN8855_ATWD2,
 			   FIELD_PREP(AN8855_ATWD2_PORT, BIT(port)));
 	if (ret)
-		return;
+		goto out;
 
-	/* Flush Dynamic entry at port */
-	an8855_fdb_cmd(priv, AN8855_ATC_MAT(AND8855_FDB_MAT_MAC_TYPE_PORT) |
-		       AN8855_FDB_FLUSH, NULL);
+	ret = an8855_fdb_cmd(priv, AN8855_ATC_MAT(AND8855_FDB_MAT_MAC_TYPE_PORT) |
+			     AN8855_FDB_FLUSH, NULL);
+out:
+	mutex_unlock(&priv->reg_mutex);
+	if (ret)
+		dev_err(priv->dev, "fast age failed on port %d: %d\n", port, ret);
 }
 
 static int an8855_update_port_member(struct dsa_switch *ds, int port,
