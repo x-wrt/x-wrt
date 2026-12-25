@@ -1,0 +1,97 @@
+Subject: [PATCH] netfilter: conntrack: notify an optional observer at unlink
+
+Call the observer once after deleting both tuples and dropping the hash
+locks. Both normal deletion and failed DESTROY event delivery take this
+path. The table reference still pins the connection, but other users may
+continue to update counters. Leave ctnetlink and its retries alone.
+
+---
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -173,6 +173,22 @@
+ 	return (struct nf_conn *)(nfct & NFCT_PTRMASK);
+ }
+ 
++/* Single observer of confirmed connections after unlink, under RCU
++ * with BH disabled and hash locks released. The table reference is still
++ * held. Counters may change concurrently. Do not sleep or retain pointers.
++ * Unregister from process context before unloading the observer.
++ */
++#define NF_CT_UNLINK_API_VERSION 1
++typedef void (*nf_ct_unlink_fn)(struct nf_conn *ct);
++
++struct nf_ct_unlink_api {
++	unsigned int version;
++	int (*register_cb)(nf_ct_unlink_fn fn);
++	void (*unregister_cb)(nf_ct_unlink_fn fn);
++};
++
++extern const struct nf_ct_unlink_api nf_ct_unlink_api;
++
+ void nf_ct_destroy(struct nf_conntrack *nfct);
+ 
+ void nf_conntrack_tcp_set_closing(struct nf_conn *ct);
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -613,6 +613,53 @@
+ }
+ EXPORT_SYMBOL(nf_ct_destroy);
+ 
++static DEFINE_MUTEX(nf_ct_unlink_mutex);
++static nf_ct_unlink_fn __rcu nf_ct_unlink_cb;
++
++static int nf_ct_unlink_register(nf_ct_unlink_fn fn)
++{
++	int ret = 0;
++
++	if (!fn)
++		return -EINVAL;
++
++	mutex_lock(&nf_ct_unlink_mutex);
++	if (rcu_access_pointer(nf_ct_unlink_cb))
++		ret = -EBUSY;
++	else
++		rcu_assign_pointer(nf_ct_unlink_cb, fn);
++	mutex_unlock(&nf_ct_unlink_mutex);
++
++	return ret;
++}
++
++static void nf_ct_unlink_unregister(nf_ct_unlink_fn fn)
++{
++	mutex_lock(&nf_ct_unlink_mutex);
++	if (rcu_access_pointer(nf_ct_unlink_cb) == fn)
++		RCU_INIT_POINTER(nf_ct_unlink_cb, NULL);
++	mutex_unlock(&nf_ct_unlink_mutex);
++	synchronize_rcu();
++}
++
++const struct nf_ct_unlink_api nf_ct_unlink_api = {
++	.version = NF_CT_UNLINK_API_VERSION,
++	.register_cb = nf_ct_unlink_register,
++	.unregister_cb = nf_ct_unlink_unregister,
++};
++EXPORT_SYMBOL_GPL(nf_ct_unlink_api);
++
++static void nf_ct_unlink_notify(struct nf_conn *ct)
++{
++	nf_ct_unlink_fn fn;
++
++	rcu_read_lock();
++	fn = rcu_dereference(nf_ct_unlink_cb);
++	if (fn && nf_ct_is_confirmed(ct))
++		fn(ct);
++	rcu_read_unlock();
++}
++
+ static void __nf_ct_delete_from_lists(struct nf_conn *ct)
+ {
+ 	struct net *net = nf_ct_net(ct);
+@@ -631,6 +678,7 @@
+ 
+ 	clean_from_lists(ct);
+ 	nf_conntrack_double_unlock(hash, reply_hash);
++	nf_ct_unlink_notify(ct);
+ }
+ 
+ static void nf_ct_delete_from_lists(struct nf_conn *ct)
