@@ -12,7 +12,7 @@ Signed-off-by: Chen Minqiang <ptpt52@gmail.com>
 ---
 --- a/drivers/net/dsa/mt7530.c
 +++ b/drivers/net/dsa/mt7530.c
-@@ -1603,6 +1603,10 @@ mt7530_port_bridge_flags(struct dsa_swit
+@@ -1626,6 +1626,10 @@ mt7530_port_bridge_flags(struct dsa_swit
  
  		priv->ports[port].isolated = !!(flags.val & BR_ISOLATED);
  
